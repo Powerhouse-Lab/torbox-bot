@@ -1,0 +1,9 @@
+# runs the bot inside your existing Gluetun container's network
+services:
+  bot:
+    build: .
+    env_file: config.env
+    restart: unless-stopped
+    network_mode: "container:gluetun"
+    volumes:
+      - ./data:/app/data
