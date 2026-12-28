@@ -1,15 +1,17 @@
 import asyncio
+import csv
 import json
 import logging
 import re
 from datetime import date, datetime, timezone
 from html import escape
-from io import BytesIO
+from io import BytesIO, StringIO
 from os import chmod, environ
 from pathlib import Path
 from secrets import token_urlsafe
 from re import search
 from time import time
+from urllib.parse import urlparse
 
 import httpx
 from pyrogram import Client, filters, idle
@@ -280,10 +282,7 @@ async def read_input(message, uid, text, mirror, chat, live=None, progress=None)
         await update("🌐 <b>Opening GDFlix file page…</b>")
         direct_url = await gdflix.resolve(text, progress=gd_progress)
         await update("✅ <b>GDFlix link resolved.</b> Submitting to TorBox…")
-        await add_item(
-            uid, chat, "w", "link", (None, direct_url),
-            torbox.source_id(original_text), mirror, live,
-        )
+        await add_gdflix_item(uid, chat, direct_url, original_text, mirror, live)
         return
 
     doc = message.document
@@ -351,9 +350,8 @@ async def process_gdflix_pack(uid, chat, code, mode, msg_id):
                 try:
                     direct_url = await gdflix.resolve(member["url"], progress=item_progress)
                     await item_progress("Submitting resolved link to TorBox…")
-                    await add_item(
-                        uid, chat, "w", "link", (None, direct_url),
-                        torbox.source_id(member["url"]), mirror_too,
+                    await add_gdflix_item(
+                        uid, chat, direct_url, member["url"], mirror_too
                     )
                     added += 1
                 except Exception as exc:
@@ -427,6 +425,155 @@ async def process_gdflix_pack(uid, chat, code, mode, msg_id):
             )
     finally:
         pack_running.discard(code)
+
+
+
+
+async def add_gdflix_item(uid, chat, direct_url, source_url, mirror, live=None):
+    """Add a GDFlix result to TorBox, explaining hoster allowlist failures."""
+    try:
+        await add_item(
+            uid, chat, "w", "link", (None, direct_url),
+            torbox.source_id(source_url), mirror, live,
+        )
+    except torbox.TorBoxError as exc:
+        message = str(exc).lower()
+        if "not supported" not in message and "unsupported_site" not in message:
+            raise
+        host = (urlparse(direct_url).hostname or "unknown host").lower()
+        try:
+            record = await torbox.hoster_for(key_of(account(uid)), direct_url)
+        except Exception:
+            record = None
+        if record:
+            label = str(record.get("name") or record.get("host") or host)
+            status = str(record.get("status") or "unknown")
+            note = str(record.get("note") or "").strip()
+            details = f"TorBox host: {label} · status: {status}."
+            if note:
+                details += f" {note}"
+        else:
+            details = f"Final download host: {host}. It is not present in TorBox's current hoster list."
+        raise ValueError(
+            "TorBox does not support the final GDFlix download host. "
+            + details
+            + " The extractor link may work in a browser, but TorBox cannot fetch this host."
+        ) from None
+
+
+async def extract_gdflix_manifest(chat, text):
+    """Resolve multiple GDFlix files/packs and send TXT + CSV manifests."""
+    links = [link for link in find_links(text) if gdflix.is_gdflix_url(link)]
+    if not links:
+        raise ValueError("Send one or more GDFlix /file/ or /pack/ links, or reply to a message containing them.")
+    if len(links) > 30:
+        raise ValueError("Please send no more than 30 GDFlix links at once.")
+
+    notice = await say(chat, "🔎 <b>Starting GDFlix bulk extraction…</b>")
+    members, seen = [], set()
+    failures = []
+    try:
+        for link_index, link in enumerate(links, 1):
+            await edit(chat, notice.id, f"📂 <b>Reading link {link_index}/{len(links)}</b>…")
+            if "/pack/" in link.split("?", 1)[0].lower():
+                try:
+                    title, pack_members = await gdflix.list_pack(
+                        link,
+                        progress=lambda stage: edit(
+                            chat, notice.id,
+                            f"📂 <b>Reading pack {link_index}/{len(links)}</b>\n{escape(stage)}"
+                        ),
+                    )
+                    for member in pack_members:
+                        member_url = member["url"]
+                        if member_url not in seen:
+                            seen.add(member_url)
+                            members.append({
+                                "name": member.get("name") or title,
+                                "url": member_url,
+                                "pack": title,
+                            })
+                except Exception as exc:
+                    failures.append({"name": link, "url": "", "status": "failed", "error": str(exc)[:300]})
+            else:
+                if link not in seen:
+                    seen.add(link)
+                    members.append({
+                        "name": link.rstrip("/").split("/")[-1],
+                        "url": link,
+                        "pack": "",
+                    })
+
+        if not members:
+            raise ValueError("No GDFlix file links were found in the supplied links.")
+
+        if len(members) > 150:
+            raise ValueError(f"Found {len(members)} files. Bulk extraction is limited to 150 files per run.")
+
+        results = []
+        for index, member in enumerate(members, 1):
+            name = str(member["name"] or f"File {index}")
+            async def progress(stage, index=index, name=name):
+                await edit(
+                    chat, notice.id,
+                    f"🔗 <b>Extracting {index}/{len(members)}</b>\n"
+                    f"<code>{escape(name[:130])}</code>\n{escape(stage)}"
+                )
+            try:
+                direct_url = await gdflix.resolve(member["url"], progress=progress)
+                results.append({
+                    "name": name,
+                    "url": direct_url,
+                    "status": "ok",
+                    "error": "",
+                    "pack": member.get("pack", ""),
+                })
+            except Exception as exc:
+                results.append({
+                    "name": name,
+                    "url": "",
+                    "status": "failed",
+                    "error": str(exc)[:300],
+                    "pack": member.get("pack", ""),
+                })
+
+            success_count = sum(1 for item in results if item["status"] == "ok")
+            await edit(
+                chat, notice.id,
+                f"🔗 <b>Bulk extraction</b> · <code>{index}/{len(members)}</code>\n"
+                f"✅ Extracted: <code>{success_count}</code> · "
+                f"⚠️ Failed: <code>{len(results) - success_count}</code>"
+            )
+
+        rows = [["name", "url", "status", "error", "pack"]]
+        rows.extend([[x["name"], x["url"], x["status"], x["error"], x["pack"]] for x in results])
+        csv_buffer = StringIO()
+        writer = csv.writer(csv_buffer)
+        writer.writerows(rows)
+        txt_lines = [x["url"] for x in results if x["url"]]
+        if txt_lines:
+            await app.send_document(
+                chat,
+                document=BytesIO(("\n".join(txt_lines) + "\n").encode("utf-8")),
+                file_name="gdflix-links.txt",
+                caption="✅ Extracted direct GDFlix links.",
+            )
+        await app.send_document(
+            chat,
+            document=BytesIO(csv_buffer.getvalue().encode("utf-8-sig")),
+            file_name="gdflix-manifest.csv",
+            caption="📑 GDFlix extraction manifest (includes any failures).",
+        )
+        done = sum(1 for x in results if x["status"] == "ok")
+        await edit(
+            chat, notice.id,
+            f"✅ <b>Extraction complete</b>\n"
+            f"Files found: <code>{len(results)}</code>\n"
+            f"Direct links: <code>{done}</code>\n"
+            f"Failed: <code>{len(results) - done + len(failures)}</code>"
+        )
+    except Exception as exc:
+        await edit(chat, notice.id, f"⚠️ <b>Extraction failed</b>\n{escape(str(exc))}")
 
 
 # ---------- links, upload, delete ----------
@@ -1416,6 +1563,7 @@ Send a magnet, link, <code>.torrent</code> or <code>.nzb</code> in private chat.
 
 <b>Commands</b> (with a link, or as a reply to one)
 /add or /mirror · get the links
+/extract · export GDFlix direct links (reply to a message or include multiple links)
 /list · your items
 /status · running tasks, with cancel
 /stats · usage
@@ -1432,9 +1580,20 @@ Send <code>token.json</code> · your Drive
 /auth · /unauth · /addsudo · /rmsudo"""
 
 
-def find_link(text):
+def find_links(text):
+    """Return every URL or magnet in a message, in the order it was sent."""
     found = search(r"(magnet:\?[^\s]+|https?://[^\s]+)", text or "")
-    return found.group(1) if found else ""
+    values = []
+    for match in __import__("re").finditer(r"(?:magnet:\?[^\s]+|https?://[^\s]+)", text or ""):
+        value = match.group(0).rstrip(".,;!?)>]}\\\"'")
+        if value and value not in values:
+            values.append(value)
+    return values
+
+
+def find_link(text):
+    links = find_links(text)
+    return links[0] if links else ""
 
 
 def target_of(message, arg):
@@ -1500,6 +1659,11 @@ async def on_message(_, message):
         elif command in ("/add", "/mirror"):
             source, link = target_of(message, arg)
             await handle_input(source, uid, link, command == "/mirror" or AUTO_MIRROR, chat)
+        elif command in ("/extract", "/batch"):
+            source_text = arg
+            if not source_text and message.reply_to_message:
+                source_text = message.reply_to_message.text or message.reply_to_message.caption or ""
+            await extract_gdflix_manifest(chat, source_text)
         elif command == "/list":
             view = await list_menu(uid)
             await say(chat, view[0], view[1])
