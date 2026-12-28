@@ -650,6 +650,20 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
         links.append((item.get("label", ""), item["attrs"].get("href", "")))
     links.extend(("Embedded mirror", src) for src in frames.items)
 
+    # GDFlix occasionally places provider URLs in inline JavaScript or
+    # JSON-encoded attributes instead of normal anchor hrefs.
+    for variant in (
+        html or "",
+        (html or "").replace(r"\\/", "/"),
+        unquote(html or ""),
+        unquote(unquote(html or "")),
+    ):
+        for match in re.findall(
+            r"""https?://[^\\s"'<>]*(?:gofile\\.io|pixeldrain\\.com|pixeldrain\\.net|pixeldrain\\.nl|pixeldrain\\.biz|pixeldrain\\.tech|pixeldrain\\.dev|pixeldra\\.in)[^\\s"'<>]*""",
+            variant, re.I,
+        ):
+            links.append(("Embedded provider URL", match.rstrip(".,);]}")))
+
     for label, href in links:
         href = (href or "").strip()
         if not href or href.startswith(("javascript:", "#")):
@@ -728,8 +742,14 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
             continue
 
         if "gofile" in probe_text or host.endswith("gofile.io"):
+            # Keep the share page as a candidate for TorBox's native GoFile
+            # resolver. Our anonymous probe may fail even when TorBox can fetch it.
+            if host == "gofile.io" or host.endswith(".gofile.io"):
+                if absolute not in seen:
+                    seen.add(absolute)
+                    candidates.append({"method": "GoFile share", "url": absolute})
             if progress:
-                progress("Checking the GoFile mirror for a public direct URL…")
+                progress("Checking the GoFile mirror and its direct download route…")
             try:
                 mirror_page = session.get(
                     absolute, headers={**_HEADERS, "Referer": page_url},
@@ -778,6 +798,12 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
                     if direct:
                         candidates.append({"method": "GoFile", "url": direct})
                         break
+                    # Keep a genuine GoFile direct endpoint for TorBox to test
+                    # even if this VPS cannot probe it anonymously.
+                    candidate_host = (urlparse(candidate).hostname or "").lower()
+                    if (candidate_host == "gofile.io" or candidate_host.endswith(".gofile.io")) and candidate not in seen:
+                        seen.add(candidate)
+                        candidates.append({"method": "GoFile direct", "url": candidate})
                 else:
                     diagnostics.append(
                         "GoFile mirror did not expose an anonymous direct URL. Its download server may require an accountToken cookie, which TorBox WebDL cannot send."
