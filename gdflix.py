@@ -185,12 +185,25 @@ def is_gdflix_url(value):
         return False
 
 
-def _page_key(html):
+def _page_key(html, page_url=None):
+    """Find the GDFlix action key in page scripts or encrypted-link query.
+
+    GDFlix also publishes file links with ?e=<encryption-key>; its own
+    domain updates describe this value as the API/encryption key.
+    """
     found = _KEY_RE.search(html or "")
     if found:
         return found.group(1)
     found = re.search(r"""["']key["']\s*[,=:]\s*["']([A-Fa-f0-9]{16,})["']""", html or "", re.I)
-    return found.group(1) if found else None
+    if found:
+        return found.group(1)
+    if page_url:
+        values = parse_qs(urlparse(page_url).query).get("e") or []
+        if values:
+            candidate = str(values[0]).strip()
+            if 8 <= len(candidate) <= 256 and re.fullmatch(r"[A-Za-z0-9._~-]+", candidate):
+                return candidate
+    return None
 
 
 
@@ -438,7 +451,7 @@ def _cloud_fallback(session, file_url, html, key, progress=None, diagnostics=Non
             if diagnostics is not None:
                 diagnostics.append(f"Fast Cloud page returned HTTP {page.status_code}.")
             return None
-        cloud_key = _page_key(page.text) or key
+        cloud_key = _page_key(page.text, page.url) or key
         host = urlparse(page.url).hostname
         if not host or not cloud_key:
             if diagnostics is not None:
@@ -534,7 +547,7 @@ def _cloud_fallback(session, file_url, html, key, progress=None, diagnostics=Non
         if direct:
             return direct
 
-        result_key = _page_key(result_page.text) or cloud_key
+        result_key = _page_key(result_page.text, result_page.url) or cloud_key
         minted = _mint(session, result_page.url, result_page.text, result_key, ("quick", "instant"))
         if minted:
             return minted
@@ -564,7 +577,7 @@ def _resolve_sync(url, progress=None):
         page_url, html = str(response.url), response.text or ""
         if progress:
             progress("GDFlix file page opened. Checking available download buttons…")
-        key = _page_key(html)
+        key = _page_key(html, url) or _page_key(html, page_url)
         if not key:
             lower = html.lower()
             if "no longer available" in lower or "file has been deleted" in lower:
