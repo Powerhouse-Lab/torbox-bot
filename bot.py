@@ -544,8 +544,13 @@ async def extract_gdflix_manifest(chat, text):
                 f"⚠️ Failed: <code>{len(results) - success_count}</code>"
             )
 
+        results.extend(failures)
         rows = [["name", "url", "status", "error", "pack"]]
-        rows.extend([[x["name"], x["url"], x["status"], x["error"], x["pack"]] for x in results])
+        rows.extend([
+            [x.get("name", ""), x.get("url", ""), x.get("status", ""),
+             x.get("error", ""), x.get("pack", "")]
+            for x in results
+        ])
         csv_buffer = StringIO()
         writer = csv.writer(csv_buffer)
         writer.writerows(rows)
@@ -569,7 +574,7 @@ async def extract_gdflix_manifest(chat, text):
             f"✅ <b>Extraction complete</b>\n"
             f"Files found: <code>{len(results)}</code>\n"
             f"Direct links: <code>{done}</code>\n"
-            f"Failed: <code>{len(results) - done + len(failures)}</code>"
+            f"Failed: <code>{len(results) - done}</code>"
         )
     except Exception as exc:
         await edit(chat, notice.id, f"⚠️ <b>Extraction failed</b>\n{escape(str(exc))}")
