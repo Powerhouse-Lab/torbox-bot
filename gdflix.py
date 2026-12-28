@@ -608,10 +608,14 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
 
         if "login" in probe_text and ("download" in probe_text or "gdflix" in host):
             diagnostics.append("Login to DL requires a GDFlix browser/account session; it is not an anonymous direct URL.")
+            if progress:
+                progress("Login to DL needs a GDFlix browser session; checking the public mirrors instead.")
             continue
 
         if "telegram" in probe_text or host in ("t.me", "telegram.me") or host.endswith(".t.me"):
             diagnostics.append("Telegram File is a Telegram message/file route, not a public HTTP file URL that TorBox can fetch.")
+            if progress:
+                progress("Telegram File needs Telegram-side file access; checking the public mirrors instead.")
             continue
 
         if "pixeldrain" in probe_text or host.endswith("pixeldrain.com"):
@@ -651,10 +655,29 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
                 )
                 provider_anchors = _Anchors()
                 provider_anchors.feed(mirror_page.text or "")
+                gofile_pages = []
                 for item in provider_anchors.items:
                     candidate = urljoin(str(mirror_page.url), item["attrs"].get("href", ""))
                     if re.search(r"gofile\.io/download/web/", candidate, re.I):
                         direct_matches.append(candidate)
+                    elif re.search(r"(?:www\.)?gofile\.io/d/", candidate, re.I):
+                        gofile_pages.append(candidate)
+
+                # GDFlix sometimes sends the GoFile button through a mirror
+                # aggregator first; follow its GoFile share page as well.
+                for gofile_page_url in gofile_pages[:4]:
+                    try:
+                        gofile_page = session.get(
+                            gofile_page_url, headers={**_HEADERS, "Referer": str(mirror_page.url)},
+                            timeout=30, allow_redirects=True,
+                        )
+                        if gofile_page.status_code < 400:
+                            direct_matches.extend(re.findall(
+                                r"""https?://[A-Za-z0-9.-]*gofile\.io/download/web/[A-Za-z0-9-]+/[^"'\s<>]+""",
+                                gofile_page.text or "", re.I,
+                            ))
+                    except Exception:
+                        continue
 
                 for candidate in direct_matches:
                     candidate = candidate.rstrip(".,);]")
@@ -771,7 +794,9 @@ def _resolve_sync(url, progress=None, all_candidates=False):
                 found.add(item["url"])
                 unique.append(item)
         if unique:
-            return unique if all_candidates else unique[0]["url"]
+            if all_candidates:
+                return {"candidates": unique, "diagnostics": diagnostics}
+            return unique[0]["url"]
 
         detail = " ".join(diagnostics)
         log.warning("GDFlix extraction failed for %s: %s", urlparse(page_url).hostname, detail or "no direct URL")
@@ -798,7 +823,7 @@ async def resolve(url, progress=None):
 
 
 async def resolve_candidates(url, progress=None):
-    """Return every public direct-file route discovered on the GDFlix page."""
+    """Return public direct-file routes plus diagnostics for skipped mirrors."""
     loop = asyncio.get_running_loop()
     notify = _progress_bridge(loop, progress)
     return await asyncio.to_thread(_resolve_sync, url, notify, True)
