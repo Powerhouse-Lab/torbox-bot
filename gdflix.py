@@ -576,6 +576,59 @@ def _cloud_fallback(session, file_url, html, key, progress=None, diagnostics=Non
     return None
 
 
+def _pixeldrain_urls(value):
+    """Normalize PixelDrain share/API links to provider and direct-file URLs."""
+    raw = unquote(unquote(str(value or "").strip()))
+    # GDFlix sometimes nests the provider URL in a redirect query parameter.
+    embedded = re.search(
+        r"""https?://(?:www\\.)?(?:pixeldrain\\.com|pixeldrain\\.net|pixeldrain\\.nl|pixeldrain\\.biz|pixeldrain\\.tech|pixeldrain\\.dev|pixeldra\\.in)/[^\\s"'<>]+""",
+        raw, re.I,
+    )
+    if embedded:
+        raw = embedded.group(0).rstrip(".,);]")
+
+    parsed = urlparse(raw)
+    host = (parsed.hostname or "").lower().removeprefix("www.")
+    valid_hosts = {
+        "pixeldrain.com", "pixeldrain.net", "pixeldrain.nl",
+        "pixeldrain.biz", "pixeldrain.tech", "pixeldrain.dev",
+        "pixeldra.in",
+    }
+    if host not in valid_hosts:
+        return None
+
+    path = parsed.path.rstrip("/")
+    file_match = re.search(
+        r"/(?:api/)?(?:file|u|d)/([A-Za-z0-9_-]+)(?:/|$)", path, re.I
+    )
+    list_match = re.search(
+        r"/(?:api/)?(?:list|l)/([A-Za-z0-9_-]+)(?:/zip)?(?:/|$)", path, re.I
+    )
+    if file_match:
+        file_id = file_match.group(1)
+        return {
+            "share": f"https://pixeldrain.com/u/{file_id}",
+            "direct": f"https://pixeldrain.com/api/file/{file_id}?download",
+        }
+    if list_match:
+        list_id = list_match.group(1)
+        return {
+            "share": f"https://pixeldrain.com/l/{list_id}",
+            "direct": f"https://pixeldrain.com/api/list/{list_id}/zip",
+        }
+
+    query = parse_qs(parsed.query)
+    for name in ("file_id", "id", "file"):
+        values = query.get(name) or []
+        if values and re.fullmatch(r"[A-Za-z0-9_-]+", str(values[0])):
+            file_id = str(values[0])
+            return {
+                "share": f"https://pixeldrain.com/u/{file_id}",
+                "direct": f"https://pixeldrain.com/api/file/{file_id}?download",
+            }
+    return None
+
+
 def _alternate_provider_directs(session, html, page_url, progress=None):
     """Try public PixelDrain/GoFile mirrors exposed by GDFlix.
 
@@ -613,28 +666,62 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
             continue
 
         if "telegram" in probe_text or host in ("t.me", "telegram.me") or host.endswith(".t.me"):
-            diagnostics.append("Telegram File is a Telegram message/file route, not a public HTTP file URL that TorBox can fetch.")
-            if progress:
-                progress("Telegram File needs Telegram-side file access; checking the public mirrors instead.")
+            # TorBox's WebDL supports public Telegram message links. They are
+            # not raw file URLs, so let TorBox's own Telegram resolver handle them.
+            message_path = parsed.path.strip("/")
+            if re.fullmatch(r"(?:s/)?[A-Za-z0-9_]+/\\d+", message_path) or re.fullmatch(r"c/\\d+/\\d+", message_path):
+                if absolute not in seen:
+                    seen.add(absolute)
+                    candidates.append({"method": "Telegram File", "url": absolute})
+                    if progress:
+                        progress("Found a Telegram message link; checking TorBox's Telegram support…")
+            else:
+                diagnostics.append("Telegram button did not contain a public message link with a message ID.")
             continue
 
-        if "pixeldrain" in probe_text or host.endswith("pixeldrain.com"):
-            match = re.search(r"pixeldrain\.com/(?:u|l|file)/([A-Za-z0-9_-]+)", absolute, re.I)
-            if not match:
-                diagnostics.append("PixelDrain mirror was found, but its file ID could not be read.")
+        if "pixeldrain" in probe_text or any(
+            host == domain or host.endswith("." + domain)
+            for domain in ("pixeldrain.com", "pixeldrain.net", "pixeldrain.nl",
+                           "pixeldrain.biz", "pixeldrain.tech", "pixeldrain.dev", "pixeldra.in")
+        ):
+            normalized = _pixeldrain_urls(absolute)
+            if not normalized:
+                # Some GDFlix mirror buttons are redirect wrappers. Follow the
+                # wrapper and inspect only the final URL; do not log query secrets.
+                try:
+                    mirror_response = session.get(
+                        absolute, headers={**_HEADERS, "Referer": page_url},
+                        timeout=30, allow_redirects=True, stream=True,
+                    )
+                    try:
+                        normalized = _pixeldrain_urls(str(mirror_response.url))
+                    finally:
+                        mirror_response.close()
+                except Exception:
+                    normalized = None
+            if not normalized:
+                safe_path = urlparse(absolute).path[:120]
+                diagnostics.append(
+                    f"PixelDrain mirror URL format was not recognized (path: {safe_path or '/'})."
+                )
                 continue
-            file_id = match.group(1)
-            direct_url = f"https://pixeldrain.com/api/file/{file_id}?download"
-            if direct_url in seen:
-                continue
-            seen.add(direct_url)
+
+            # Keep the standard share link as a candidate for TorBox's own
+            # PixelDrain integration, even if anonymous hotlink probing is blocked.
+            for candidate_url, method in (
+                (normalized["share"], "PixelDrain"),
+                (normalized["direct"], "PixelDrain direct API"),
+            ):
+                if candidate_url not in seen:
+                    seen.add(candidate_url)
+                    candidates.append({"method": method, "url": candidate_url})
             if progress:
-                progress("Trying the PixelDrain mirror…")
-            direct = _probe_direct_without_session(direct_url, progress)
-            if direct:
-                candidates.append({"method": "PixelDrain", "url": direct})
-            else:
-                diagnostics.append("PixelDrain mirror did not allow an anonymous direct-file request (it may be rate-limited or require captcha).")
+                progress("PixelDrain link recognized; checking its direct API endpoint…")
+            direct = _probe_direct_without_session(normalized["direct"], progress)
+            if not direct:
+                diagnostics.append(
+                    "PixelDrain direct endpoint did not allow anonymous probing; TorBox's native PixelDrain resolver will still be tried."
+                )
             continue
 
         if "gofile" in probe_text or host.endswith("gofile.io"):
