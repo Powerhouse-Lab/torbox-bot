@@ -271,7 +271,7 @@ async def resolve_gdflix_for_torbox(uid, source_url, progress=None):
         details = f"{details}; {mirror_notes}" if details else mirror_notes
     raise ValueError(
         "GDFlix links were extracted, but none of the available public routes is on TorBox's supported-host list. "
-        f"Checked: {details}. Login-only and Telegram message routes cannot be submitted as ordinary TorBox WebDL URLs."
+        f"Checked: {details}. Login-only routes require a GDFlix browser/account session; Telegram routes must be public message links supported by TorBox."
     )
 
 
