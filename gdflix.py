@@ -581,7 +581,7 @@ def _pixeldrain_urls(value):
     raw = unquote(unquote(str(value or "").strip()))
     # GDFlix sometimes nests the provider URL in a redirect query parameter.
     embedded = re.search(
-        r"""https?://(?:www\\.)?(?:pixeldrain\\.com|pixeldrain\\.net|pixeldrain\\.nl|pixeldrain\\.biz|pixeldrain\\.tech|pixeldrain\\.dev|pixeldra\\.in)/[^\\s"'<>]+""",
+        r"""https?://(?:www\.)?(?:pixeldrain\.com|pixeldrain\.net|pixeldrain\.nl|pixeldrain\.biz|pixeldrain\.tech|pixeldrain\.dev|pixeldra\.in)/[^\s"'<>]+""",
         raw, re.I,
     )
     if embedded:
@@ -669,7 +669,7 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
             # TorBox's WebDL supports public Telegram message links. They are
             # not raw file URLs, so let TorBox's own Telegram resolver handle them.
             message_path = parsed.path.strip("/")
-            if re.fullmatch(r"(?:s/)?[A-Za-z0-9_]+/\\d+", message_path) or re.fullmatch(r"c/\\d+/\\d+", message_path):
+            if re.fullmatch(r"(?:s/)?[A-Za-z0-9_]+/\d+", message_path) or re.fullmatch(r"c/\d+/\d+", message_path):
                 if absolute not in seen:
                     seen.add(absolute)
                     candidates.append({"method": "Telegram File", "url": absolute})
