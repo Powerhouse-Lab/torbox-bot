@@ -13,7 +13,7 @@ from urllib.parse import urlparse
 from yt_dlp import YoutubeDL
 
 
-MAX_BYTES = 2 * 1024 * 1024 * 1024
+MAX_BYTES = 2000 * 1024 * 1024
 
 
 def validate_public_url(url):
