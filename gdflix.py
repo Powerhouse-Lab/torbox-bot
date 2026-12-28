@@ -8,7 +8,7 @@ import asyncio
 import json
 import re
 from html.parser import HTMLParser
-from urllib.parse import urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlsplit, urlunsplit
 
 from curl_cffi import requests
 
@@ -189,6 +189,156 @@ def _page_key(html):
     return found.group(1) if found else None
 
 
+
+
+def _button_links(html, page_url):
+    """Return actionable GDFlix buttons as absolute (label, URL) pairs."""
+    parser = _Anchors()
+    parser.feed(html or "")
+    found = []
+    for item in parser.items:
+        href = (item["attrs"].get("href") or "").strip()
+        label = item.get("label", "")
+        classes = (item["attrs"].get("class") or "").lower()
+        if not href or href.startswith(("javascript:", "#")):
+            continue
+        if "btn" not in classes and not re.search(r"quick|instant|cloud|download", label, re.I):
+            continue
+        found.append((label, urljoin(page_url, href)))
+    return found
+
+
+def _probe_direct_without_session(url, progress=None):
+    """Verify a candidate works without GDFlix cookies or a Referer header.
+
+    This approximates what TorBox can fetch: a normal public GET to the final URL.
+    Redirects are followed here so we submit the final destination to TorBox.
+    """
+    probe = requests.Session(impersonate="chrome")
+    try:
+        response = probe.get(
+            url,
+            headers={
+                "User-Agent": _HEADERS["User-Agent"],
+                "Accept": "*/*",
+                "Accept-Encoding": "identity",
+                "Range": "bytes=0-65535",
+            },
+            timeout=60,
+            allow_redirects=True,
+            stream=True,
+        )
+        try:
+            if response.status_code not in (200, 206):
+                return None
+            content_type = (response.headers.get("content-type") or "").lower()
+            if any(t in content_type for t in ("text/html", "text/plain", "application/json")):
+                return None
+            iterator = response.iter_content(65536)
+            first = next(iterator, b"")
+            if not first:
+                return None
+            if first.lstrip().lower().startswith((b"<!doctype html", b"<html", b"{")):
+                return None
+            final_url = str(response.url)
+            if progress:
+                progress("Verified a public file URL (no browser session needed).")
+            return final_url
+        finally:
+            response.close()
+    except Exception:
+        return None
+    finally:
+        probe.close()
+
+
+def _instant_direct(session, instant_url, referer, progress=None):
+    """Unwrap the Instant DL button's redirect/JS bounce to its actual file URL."""
+    response = session.get(
+        instant_url,
+        headers={**_HEADERS, "Referer": referer},
+        timeout=60,
+        allow_redirects=False,
+    )
+    candidate = ""
+    location = response.headers.get("Location", "")
+    if location:
+        absolute = urljoin(str(response.url), location)
+        query = parse_qs(urlparse(absolute).query)
+        candidate = (query.get("url") or query.get("link") or [""])[0]
+        if not candidate and any(
+            host in absolute.lower()
+            for host in ("googleusercontent.com", "storage.googleapis", "workers.dev")
+        ):
+            candidate = absolute
+        candidate = unquote(candidate) if candidate else ""
+
+    body = response.text or ""
+    if not candidate:
+        match = re.search(
+            r"""window\\.location\\.href\\s*=\\s*["']([^"']+)["']""",
+            body,
+            re.I,
+        )
+        if match:
+            hop_url = urljoin(str(response.url), match.group(1))
+            hop = session.get(
+                hop_url,
+                headers={**_HEADERS, "Referer": str(response.url)},
+                timeout=60,
+                allow_redirects=True,
+            )
+            hop_type = (hop.headers.get("content-type") or "").lower()
+            if "text/html" not in hop_type:
+                candidate = str(hop.url)
+            else:
+                for label, href in _button_links(hop.text, str(hop.url)):
+                    if any(host in href.lower() for host in (
+                        "googleusercontent.com", "storage.googleapis", "workers.dev"
+                    )):
+                        candidate = href
+                        break
+
+    if not candidate:
+        match = re.search(
+            r"""https?://[^\s"'<>]*(?:video-downloads\\.googleusercontent\\.com|storage\\.googleapis\\.com)[^\s"'<>]+""",
+            body,
+            re.I,
+        )
+        if match:
+            candidate = match.group(0)
+
+    if not candidate:
+        return None
+    candidate = urljoin(str(response.url), candidate)
+    if progress:
+        progress("Checking the Quick DL destination…")
+    return _probe_direct_without_session(candidate, progress)
+
+
+def _cloud_result_direct(session, result_page, task_url, progress=None):
+    """Resolve a final Fast Cloud page to an anonymous, direct file URL."""
+    for label, href in _button_links(result_page.text, str(result_page.url)):
+        if not re.search(r"download|instant|quick|file|server", label, re.I):
+            continue
+        if progress:
+            progress("Checking a Fast Cloud download server…")
+        direct = _probe_direct_without_session(href, progress)
+        if direct:
+            return direct
+    # Some GDFlix cloud pages embed the public CDN URL in page scripts.
+    for pattern in (
+        r"""https?://[^\s"'<>]*video-downloads\\.googleusercontent\\.com[^\s"'<>]+""",
+        r"""https?://[^\s"'<>]*storage\\.googleapis\\.com[^\s"'<>]+""",
+    ):
+        match = re.search(pattern, result_page.text or "", re.I)
+        if match:
+            direct = _probe_direct_without_session(match.group(0), progress)
+            if direct:
+                return direct
+    return None
+
+
 def _response_json(response):
     try:
         data = response.json()
@@ -232,15 +382,15 @@ def _mint(session, page_url, html, key, actions=("instant", "quick", "direct", "
 
         if payload.get("error"):
             continue
-        candidate = (
-            payload.get("url")
-            or payload.get("visit_url")
-            or payload.get("download_url")
-        )
+        # visit_url is commonly an intermediate page, not a direct file URL.
+        candidate = payload.get("url") or payload.get("download_url")
         if isinstance(candidate, str):
             candidate = candidate.replace("\\/", "/").strip()
+            candidate = urljoin(page_url, candidate)
             if candidate.startswith(("https://", "http://")):
-                return candidate
+                checked = _probe_direct_without_session(candidate)
+                if checked:
+                    return checked
     return None
 
 
@@ -338,22 +488,15 @@ def _cloud_fallback(session, file_url, html, key, progress=None):
         )
         if result_page.status_code >= 400:
             return None
+        # The cloud page's actual download buttons point to file hosts.
+        direct = _cloud_result_direct(session, result_page, task_url, progress)
+        if direct:
+            return direct
+
         result_key = _page_key(result_page.text) or cloud_key
         minted = _mint(session, result_page.url, result_page.text, result_key, ("quick", "instant"))
         if minted:
             return minted
-
-        parser = _Anchors()
-        parser.feed(result_page.text or "")
-        for item in parser.items:
-            href = (item["attrs"].get("href") or "").strip()
-            label = item.get("label", "").lower()
-            if not href or href.startswith(("javascript:", "#")):
-                continue
-            candidate = urljoin(result_page.url, href)
-            host = (urlparse(candidate).hostname or "").lower()
-            if "download" in label and host and host != (urlparse(result_page.url).hostname or "").lower():
-                return candidate
     except Exception:
         return None
     return None
@@ -372,31 +515,60 @@ def _resolve_sync(url, progress=None):
         )
         if response.status_code >= 400:
             raise GDFlixError(f"GDFlix file page returned HTTP {response.status_code}.")
-        page_url, html = response.url, response.text or ""
+        page_url, html = str(response.url), response.text or ""
         if progress:
-            progress("GDFlix file page opened. Checking available download options…")
+            progress("GDFlix file page opened. Checking available download buttons…")
         key = _page_key(html)
         if not key:
             lower = html.lower()
             if "no longer available" in lower or "file has been deleted" in lower:
                 raise GDFlixError("This GDFlix file is unavailable or has been deleted.")
-            if "cf-chl-" in lower or "cloudflare" in lower and "challenge" in lower:
+            if "cf-chl-" in lower or ("cloudflare" in lower and "challenge" in lower):
                 raise GDFlixError("GDFlix blocked the server request with a browser challenge.")
             raise GDFlixError("Could not find the GDFlix download key on the file page.")
 
-        if progress:
-            progress("Trying Quick DL…")
-        direct = _mint(session, page_url, html, key)
-        if not direct:
+        buttons = _button_links(html, page_url)
+        # Prefer the dedicated Instant/Quick button. Do not mistake the cloud
+        # button for a direct file URL when the page combines the two labels.
+        instant_buttons = [
+            href for label, href in buttons
+            if re.search(r"instant", label, re.I)
+            and "/cloud/" not in href.lower()
+        ]
+        quick_buttons = [
+            href for label, href in buttons
+            if re.search(r"quick", label, re.I)
+            and "/cloud/" not in href.lower()
+        ]
+        cloud = _cloud_link(html, page_url)
+
+        for instant_url in instant_buttons + quick_buttons:
             if progress:
-                progress("Quick DL was unavailable. Trying Fast Cloud…")
+                progress("Following the GDFlix Quick/Instant DL button…")
+            try:
+                direct = _instant_direct(session, instant_url, page_url, progress)
+            except Exception:
+                direct = None
+            if direct:
+                return direct
+
+        if progress:
+            progress("Quick DL did not yield a public file URL. Trying Fast Cloud…")
+        if cloud:
             direct = _cloud_fallback(session, page_url, html, key, progress)
-        if not direct:
-            raise GDFlixError(
-                "GDFlix did not provide a Quick DL or Fast Cloud download URL. "
-                "The file may not have an available download route."
-            )
-        return direct
+            if direct:
+                return direct
+
+        # Keep the POST-based path as a compatibility fallback, but only accept
+        # an URL that a fresh client can download without GDFlix cookies/referer.
+        direct = _mint(session, page_url, html, key)
+        if direct:
+            return direct
+
+        raise GDFlixError(
+            "GDFlix produced no public direct-file URL. TorBox cannot use an "
+            "intermediate page, a browser-session-only link, or a redirect."
+        )
     except GDFlixError:
         raise
     except Exception as exc:
