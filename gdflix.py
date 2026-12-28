@@ -6,11 +6,15 @@ button), not POSTing action=instant to the public /file/<id> page.
 """
 import asyncio
 import json
+import logging
 import re
 from html.parser import HTMLParser
 from urllib.parse import parse_qs, unquote, urljoin, urlparse, urlsplit, urlunsplit
 
 from curl_cffi import requests
+
+
+log = logging.getLogger(__name__)
 
 
 _HEADERS = {
@@ -414,12 +418,16 @@ def _cloud_link(html, page_url):
     return None
 
 
-def _cloud_fallback(session, file_url, html, key, progress=None):
+def _cloud_fallback(session, file_url, html, key, progress=None, diagnostics=None):
     """Fallback for pages that expose a Fast Cloud/Cloud action."""
     cloud_url = _cloud_link(html, file_url)
     if not cloud_url:
+        if diagnostics is not None:
+            diagnostics.append("No Fast Cloud button was found on the GDFlix file page.")
         return None
     try:
+        if progress:
+            progress("Opening the Fast Cloud page…")
         page = session.get(
             cloud_url,
             headers={**_HEADERS, "Referer": file_url},
@@ -427,11 +435,17 @@ def _cloud_fallback(session, file_url, html, key, progress=None):
             allow_redirects=True,
         )
         if page.status_code >= 400:
+            if diagnostics is not None:
+                diagnostics.append(f"Fast Cloud page returned HTTP {page.status_code}.")
             return None
         cloud_key = _page_key(page.text) or key
         host = urlparse(page.url).hostname
         if not host or not cloud_key:
+            if diagnostics is not None:
+                diagnostics.append("Fast Cloud page did not contain a usable download key.")
             return None
+        if progress:
+            progress("Requesting a Fast Cloud preparation task…")
         response = session.post(
             page.url,
             headers={
@@ -446,13 +460,21 @@ def _cloud_fallback(session, file_url, html, key, progress=None):
         )
         payload = _response_json(response)
         task = payload.get("url") or payload.get("task_url")
-        if payload.get("error") or not isinstance(task, str) or not task:
+        if response.status_code >= 400 or payload.get("error") or not isinstance(task, str) or not task:
+            reason = payload.get("error") or payload.get("message") or f"HTTP {response.status_code}; no task URL"
+            if diagnostics is not None:
+                diagnostics.append(f"Fast Cloud task request failed: {str(reason)[:180]}")
             return None
+        if progress:
+            progress("Fast Cloud task created. Waiting for its result…")
         task_url = urljoin(page.url, task)
         poll_url = task_url + ("&" if "?" in task_url else "?") + "xhr=1"
         deadline = __import__("time").monotonic() + 240
         redirect = None
         last_state = None
+        poll_count = 0
+        last_http = None
+        last_error = None
         while __import__("time").monotonic() < deadline:
             try:
                 status = session.get(
@@ -465,21 +487,36 @@ def _cloud_fallback(session, file_url, html, key, progress=None):
                     },
                     timeout=30,
                 )
+                poll_count += 1
+                last_http = status.status_code
                 state = _response_json(status)
                 redirect = state.get("redirect")
                 if redirect:
                     break
                 if state.get("error"):
+                    last_error = str(state.get("error"))[:180]
+                    if diagnostics is not None:
+                        diagnostics.append(f"Fast Cloud task reported an error: {last_error}")
                     return None
                 state_text = str(state.get("percent") or state.get("status") or "waiting")
                 if progress and state_text != last_state:
                     progress(f"Fast Cloud is preparing the download ({state_text})…")
                     last_state = state_text
-            except Exception:
-                pass
+            except Exception as exc:
+                last_error = type(exc).__name__
+                if diagnostics is not None:
+                    diagnostics.append(f"Fast Cloud poll request failed: {last_error}")
             __import__("time").sleep(5)
         if not redirect:
+            detail = f"Fast Cloud timed out after {poll_count} polls (last HTTP {last_http or 'unknown'})."
+            if last_error:
+                detail += f" Last poll issue: {last_error}."
+            if diagnostics is not None:
+                diagnostics.append(detail)
+            log.warning("%s", detail)
             return None
+        if progress:
+            progress("Fast Cloud is ready. Opening its result page…")
         result_page = session.get(
             urljoin(page.url, redirect),
             headers={**_HEADERS, "Referer": task_url},
@@ -487,7 +524,11 @@ def _cloud_fallback(session, file_url, html, key, progress=None):
             allow_redirects=True,
         )
         if result_page.status_code >= 400:
+            if diagnostics is not None:
+                diagnostics.append(f"Fast Cloud result page returned HTTP {result_page.status_code}.")
             return None
+        if progress:
+            progress("Inspecting the Fast Cloud result for a public file URL…")
         # The cloud page's actual download buttons point to file hosts.
         direct = _cloud_result_direct(session, result_page, task_url, progress)
         if direct:
@@ -497,8 +538,13 @@ def _cloud_fallback(session, file_url, html, key, progress=None):
         minted = _mint(session, result_page.url, result_page.text, result_key, ("quick", "instant"))
         if minted:
             return minted
-    except Exception:
-        return None
+        if diagnostics is not None:
+            diagnostics.append("Fast Cloud completed, but its result did not expose an anonymous direct-file URL.")
+    except Exception as exc:
+        detail = f"Fast Cloud resolver raised {type(exc).__name__}."
+        log.exception("GDFlix Fast Cloud resolver failed")
+        if diagnostics is not None:
+            diagnostics.append(detail)
     return None
 
 
@@ -554,10 +600,13 @@ def _resolve_sync(url, progress=None):
 
         if progress:
             progress("Quick DL did not yield a public file URL. Trying Fast Cloud…")
+        diagnostics = []
         if cloud:
-            direct = _cloud_fallback(session, page_url, html, key, progress)
+            direct = _cloud_fallback(session, page_url, html, key, progress, diagnostics)
             if direct:
                 return direct
+        else:
+            diagnostics.append("No Fast Cloud button was found on the GDFlix file page.")
 
         # Keep the POST-based path as a compatibility fallback, but only accept
         # an URL that a fresh client can download without GDFlix cookies/referer.
@@ -565,10 +614,15 @@ def _resolve_sync(url, progress=None):
         if direct:
             return direct
 
-        raise GDFlixError(
-            "GDFlix produced no public direct-file URL. TorBox cannot use an "
-            "intermediate page, a browser-session-only link, or a redirect."
+        detail = " ".join(diagnostics)
+        log.warning("GDFlix extraction failed for %s: %s", urlparse(page_url).hostname, detail or "no direct URL")
+        message = (
+            "GDFlix did not provide a public direct-file URL. "
+            "TorBox cannot use an intermediate page or a browser-session-only link."
         )
+        if detail:
+            message += f" Diagnostic: {detail}"
+        raise GDFlixError(message)
     except GDFlixError:
         raise
     except Exception as exc:
