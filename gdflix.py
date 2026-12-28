@@ -53,6 +53,123 @@ class _Anchors(HTMLParser):
             self.current = None
 
 
+
+
+class _PackPage(HTMLParser):
+    """Collect the pack title and links to its individual GDFlix file pages."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.title_parts = []
+        self.heading_parts = []
+        self.links = []
+        self._capture = None
+        self._anchor = None
+
+    def handle_starttag(self, tag, attrs):
+        tag = tag.lower()
+        if tag in ("title", "h3"):
+            self._capture = tag
+        elif tag == "a":
+            self._anchor = {"href": dict(attrs).get("href", ""), "text": []}
+
+    def handle_data(self, data):
+        if self._capture == "title":
+            self.title_parts.append(data)
+        elif self._capture == "h3":
+            self.heading_parts.append(data)
+        if self._anchor is not None:
+            self._anchor["text"].append(data)
+
+    def handle_endtag(self, tag):
+        tag = tag.lower()
+        if tag == "a" and self._anchor is not None:
+            self._anchor["label"] = " ".join(" ".join(self._anchor["text"]).split())
+            self.links.append(self._anchor)
+            self._anchor = None
+        elif tag == self._capture:
+            self._capture = None
+
+
+def _progress_bridge(loop, callback):
+    """Allow synchronous resolver threads to publish progress to the async bot."""
+    def notify(message):
+        if not callback:
+            return
+        try:
+            future = asyncio.run_coroutine_threadsafe(callback(message), loop)
+            future.result(timeout=20)
+        except Exception:
+            pass
+    return notify
+
+
+def _pack_members_sync(url, progress=None):
+    session = requests.Session(impersonate="chrome")
+    try:
+        if progress:
+            progress("Loading the GDFlix pack page…")
+        response = session.get(
+            url, headers=_HEADERS, timeout=60, allow_redirects=True
+        )
+        if response.status_code >= 400:
+            raise GDFlixError(f"GDFlix pack page returned HTTP {response.status_code}.")
+        html = response.text or ""
+        if "just a moment" in html.lower() and "cloudflare" in html.lower():
+            raise GDFlixError("GDFlix blocked the pack request with a browser challenge.")
+
+        page = _PackPage()
+        page.feed(html)
+        page_url = str(response.url)
+        title = " ".join(" ".join(page.heading_parts).split())
+        if not title:
+            title = " ".join(" ".join(page.title_parts).split())
+        title = re.sub(r"^GDFlix\s*\|\s*", "", title, flags=re.I).strip() or "GDFlix Pack"
+
+        members, seen = [], set()
+        for anchor in page.links:
+            href = (anchor.get("href") or "").strip()
+            if not href:
+                continue
+            member_url = urljoin(page_url, href)
+            parsed = urlparse(member_url)
+            if "/file/" not in parsed.path.lower() or not is_gdflix_url(member_url):
+                continue
+            member_url = member_url.split("#", 1)[0]
+            if member_url in seen:
+                continue
+            seen.add(member_url)
+            label = anchor.get("label") or ""
+            size_match = re.search(r"\[([^\]]+)\]\s*$", label)
+            name = re.sub(r"\s*\[[^\]]+\]\s*$", "", label).strip()
+            if not name:
+                name = parsed.path.rstrip("/").split("/")[-1] or f"file-{len(members) + 1}"
+            members.append({
+                "name": name,
+                "size": size_match.group(1) if size_match else "",
+                "url": member_url,
+            })
+
+        if not members:
+            raise GDFlixError("No individual file links were found on this GDFlix pack page.")
+        if progress:
+            progress(f"Found {len(members)} file(s) in “{title}”.")
+        return title, members
+    except GDFlixError:
+        raise
+    except Exception as exc:
+        raise GDFlixError(f"GDFlix pack lookup failed ({type(exc).__name__}).") from None
+    finally:
+        session.close()
+
+
+async def list_pack(url, progress=None):
+    """Return the pack title and its individual file-page links."""
+    loop = asyncio.get_running_loop()
+    notify = _progress_bridge(loop, progress)
+    return await asyncio.to_thread(_pack_members_sync, url, notify)
+
+
 def is_gdflix_url(value):
     try:
         parsed = urlparse(str(value))
@@ -147,7 +264,7 @@ def _cloud_link(html, page_url):
     return None
 
 
-def _cloud_fallback(session, file_url, html, key):
+def _cloud_fallback(session, file_url, html, key, progress=None):
     """Fallback for pages that expose a Fast Cloud/Cloud action."""
     cloud_url = _cloud_link(html, file_url)
     if not cloud_url:
@@ -185,6 +302,7 @@ def _cloud_fallback(session, file_url, html, key):
         poll_url = task_url + ("&" if "?" in task_url else "?") + "xhr=1"
         deadline = __import__("time").monotonic() + 240
         redirect = None
+        last_state = None
         while __import__("time").monotonic() < deadline:
             try:
                 status = session.get(
@@ -203,6 +321,10 @@ def _cloud_fallback(session, file_url, html, key):
                     break
                 if state.get("error"):
                     return None
+                state_text = str(state.get("percent") or state.get("status") or "waiting")
+                if progress and state_text != last_state:
+                    progress(f"Fast Cloud is preparing the download ({state_text})…")
+                    last_state = state_text
             except Exception:
                 pass
             __import__("time").sleep(5)
@@ -237,7 +359,7 @@ def _cloud_fallback(session, file_url, html, key):
     return None
 
 
-def _resolve_sync(url):
+def _resolve_sync(url, progress=None):
     if not is_gdflix_url(url):
         raise GDFlixError("Please send a valid GDFlix file link.")
     session = requests.Session(impersonate="chrome")
@@ -251,6 +373,8 @@ def _resolve_sync(url):
         if response.status_code >= 400:
             raise GDFlixError(f"GDFlix file page returned HTTP {response.status_code}.")
         page_url, html = response.url, response.text or ""
+        if progress:
+            progress("GDFlix file page opened. Checking available download options…")
         key = _page_key(html)
         if not key:
             lower = html.lower()
@@ -260,9 +384,13 @@ def _resolve_sync(url):
                 raise GDFlixError("GDFlix blocked the server request with a browser challenge.")
             raise GDFlixError("Could not find the GDFlix download key on the file page.")
 
+        if progress:
+            progress("Trying Quick DL…")
         direct = _mint(session, page_url, html, key)
         if not direct:
-            direct = _cloud_fallback(session, page_url, html, key)
+            if progress:
+                progress("Quick DL was unavailable. Trying Fast Cloud…")
+            direct = _cloud_fallback(session, page_url, html, key, progress)
         if not direct:
             raise GDFlixError(
                 "GDFlix did not provide a Quick DL or Fast Cloud download URL. "
@@ -277,6 +405,8 @@ def _resolve_sync(url):
         session.close()
 
 
-async def resolve(url):
-    """Resolve a GDFlix page without blocking the Telegram bot's event loop."""
-    return await asyncio.to_thread(_resolve_sync, url)
+async def resolve(url, progress=None):
+    """Resolve a GDFlix file page and report stages without blocking the bot."""
+    loop = asyncio.get_running_loop()
+    notify = _progress_bridge(loop, progress)
+    return await asyncio.to_thread(_resolve_sync, url, notify)
