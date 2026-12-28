@@ -395,10 +395,17 @@ async def read_input(message, uid, text, mirror, chat, live=None, progress=None)
         await update("🌐 <b>Opening GDFlix file page…</b>")
         candidates = await resolve_gdflix_for_torbox(uid, text, progress=gd_progress)
         methods = {str(item.get("method") or "").lower() for item in candidates}
+        now = time()
+        for expired in [
+            key for key, value in gdflix_route_choices.items()
+            if value.get("expires", 0) <= now
+        ]:
+            gdflix_route_choices.pop(expired, None)
         code = token_urlsafe(7)
         gdflix_route_choices[code] = {
             "uid": uid, "chat": chat, "source": original_text,
             "mirror": mirror, "candidates": candidates,
+            "expires": now + 1800,
         }
         rows = [[Btn("⚡ Auto (recommended)", callback_data=f"gf|{code}|auto")]]
         if any(name.startswith("gofile") for name in methods):
@@ -1719,7 +1726,11 @@ async def on_button(_, query):
             await query.answer("Trying selected GDFlix route…")
             code, choice = args
             selection = gdflix_route_choices.get(code)
-            if not selection or selection["uid"] != uid:
+            if (
+                not selection or selection["uid"] != uid
+                or selection.get("expires", 0) <= time()
+            ):
+                gdflix_route_choices.pop(code, None)
                 await edit(chat, query.message.id, "⚠️ This GDFlix route selection expired. Send the file link again.")
                 return
             if choice == "auto":
