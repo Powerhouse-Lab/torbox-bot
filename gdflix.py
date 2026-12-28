@@ -654,12 +654,12 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
     # JSON-encoded attributes instead of normal anchor hrefs.
     for variant in (
         html or "",
-        (html or "").replace(r"\\/", "/"),
+        (html or "").replace(r"\/", "/"),
         unquote(html or ""),
         unquote(unquote(html or "")),
     ):
         for match in re.findall(
-            r"""https?://[^\\s"'<>]*(?:gofile\\.io|pixeldrain\\.com|pixeldrain\\.net|pixeldrain\\.nl|pixeldrain\\.biz|pixeldrain\\.tech|pixeldrain\\.dev|pixeldra\\.in)[^\\s"'<>]*""",
+            r"""https?://[^\s"'<>]*(?:gofile\.io|pixeldrain\.com|pixeldrain\.net|pixeldrain\.nl|pixeldrain\.biz|pixeldrain\.tech|pixeldrain\.dev|pixeldra\.in)[^\s"'<>]*""",
             variant, re.I,
         ):
             links.append(("Embedded provider URL", match.rstrip(".,);]}")))
@@ -801,8 +801,7 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
                     # Keep a genuine GoFile direct endpoint for TorBox to test
                     # even if this VPS cannot probe it anonymously.
                     candidate_host = (urlparse(candidate).hostname or "").lower()
-                    if (candidate_host == "gofile.io" or candidate_host.endswith(".gofile.io")) and candidate not in seen:
-                        seen.add(candidate)
+                    if candidate_host == "gofile.io" or candidate_host.endswith(".gofile.io"):
                         candidates.append({"method": "GoFile direct", "url": candidate})
                 else:
                     diagnostics.append(
