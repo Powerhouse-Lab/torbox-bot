@@ -12,6 +12,7 @@ from secrets import token_urlsafe
 from re import search
 from time import time
 from urllib.parse import urlparse
+from tempfile import TemporaryDirectory
 
 import httpx
 from pyrogram import Client, filters, idle
@@ -26,6 +27,7 @@ import store
 import tgvideo
 import web
 import torbox
+import ytdlp_support
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 # request URLs can contain the API key
@@ -44,7 +46,10 @@ PAGE = 8
 PUBLIC_URL = environ.get("PUBLIC_URL", "").strip().rstrip("/")
 LINK_HOURS = float(environ.get("LINK_HOURS") or 3)
 METHOD = environ.get("MIRROR_METHOD", "auto").strip().lower()
-progress_of = {}  # (uid, ref) -> text shown when GDrive is tapped during a mirror
+progress_of = {}  # (uid, ref) -> current Drive mirror state
+drive_status_messages = {}  # (uid, ref) -> (chat, message id)
+drive_status_updated = {}  # (uid, ref) -> last status edit time
+gdflix_route_choices = {}  # short-lived manual GoFile/PixelDrain selections
 DRIVE_PUBLIC = environ.get("DRIVE_PUBLIC", "0") == "1"
 CARD_HOURS = float(environ.get("CARD_DELETE_HOURS") or 0)
 DAILY_GB = float(environ.get("DAILY_GB_LIMIT") or 0)
@@ -137,6 +142,51 @@ def bar(fraction):
     return "▰" * done + "▱" * (10 - done) + f" {done * 10}%"
 
 
+def eta_label(seconds):
+    try:
+        seconds = max(0, int(float(seconds or 0)))
+    except (TypeError, ValueError):
+        return "unknown"
+    if not seconds:
+        return "unknown"
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    if minutes:
+        return f"{minutes}m {seconds}s"
+    return f"{seconds}s"
+
+
+def download_status_text(item, name=None):
+    """Show TorBox state, percentage, byte counts, speed and ETA."""
+    progress = float(item.get("progress") or 0)
+    if progress > 1:
+        progress /= 100
+    total = int(item.get("size") or 0)
+    try:
+        done = int(item.get("downloaded_bytes") or item.get("downloaded") or total * progress)
+    except (TypeError, ValueError):
+        done = int(total * progress)
+    speed = int(item.get("download_speed") or 0)
+    eta = item.get("eta")
+    state = str(item.get("download_state") or (
+        "completed" if item.get("download_finished") or item.get("download_present") else "queued"
+    ))
+    title = escape(short(name or item.get("name") or "Download", 100))
+    percent = max(0, min(100, int(progress * 100)))
+    lines = [
+        f"⬇️ <b>{title}</b>",
+        f"<code>{escape(state)}</code>",
+        f"{bar(progress)} · <b>{percent}%</b>",
+    ]
+    if total:
+        lines.append(f"📦 <code>{size(done)} / {size(total)}</code>")
+    lines.append(f"⚡ Speed: <code>{size(speed)}/s</code>" if speed else "⚡ Speed: <code>waiting for speed data</code>")
+    lines.append(f"⏳ ETA: <code>{eta_label(eta)}</code>")
+    return "\n".join(lines)
+
+
 async def say_lines(chat, lines):
     chunk = ""
     for line in lines:
@@ -196,7 +246,7 @@ async def add_item(uid, chat, kind, field, value, src, mirror, live=None):
         return
     if not msg_id:
         msg_id = (await say(chat, "⏳")).id
-    await edit(chat, msg_id, "⏳ <b>Downloading on TorBox</b>\n" + bar((it or {}).get("progress")))
+    await edit(chat, msg_id, download_status_text(it or {}, it.get("name") if it else None))
     store.run("INSERT OR REPLACE INTO notices VALUES(?,?,?)", chat, ref, msg_id)
 
 
@@ -344,8 +394,28 @@ async def read_input(message, uid, text, mirror, chat, live=None, progress=None)
 
         await update("🌐 <b>Opening GDFlix file page…</b>")
         candidates = await resolve_gdflix_for_torbox(uid, text, progress=gd_progress)
-        await update("✅ <b>GDFlix routes extracted.</b> Trying TorBox automatically…")
-        await add_gdflix_routes(uid, chat, candidates, original_text, mirror, live)
+        methods = {str(item.get("method") or "").lower() for item in candidates}
+        code = token_urlsafe(7)
+        gdflix_route_choices[code] = {
+            "uid": uid, "chat": chat, "source": original_text,
+            "mirror": mirror, "candidates": candidates,
+        }
+        rows = [[Btn("⚡ Auto (recommended)", callback_data=f"gf|{code}|auto")]]
+        if any(name.startswith("gofile") for name in methods):
+            rows.append([Btn("🌐 GoFile", callback_data=f"gf|{code}|gofile")])
+        if any(name.startswith("pixeldrain") for name in methods):
+            rows.append([Btn("📦 PixelDrain", callback_data=f"gf|{code}|pixeldrain")])
+        if any(name.startswith("telegram") for name in methods):
+            rows.append([Btn("📤 Telegram File", callback_data=f"gf|{code}|telegram")])
+        prompt = (
+            "✅ <b>GDFlix download routes found</b>\n"
+            "Choose a mirror, or let the bot try the best route automatically."
+        )
+        if live:
+            live[1].append(True)
+            await edit(chat, live[0], prompt, Markup(rows))
+        else:
+            await say(chat, prompt, Markup(rows))
         return
 
     doc = message.document
@@ -666,6 +736,14 @@ def info(it, ref, f=None):
     quality = search(r"(?i)\b(2160p|1080p|720p|480p)\b", name)
     if quality:
         lines.append(f"📺 <b>Quality:</b> <code>{quality.group(1).lower()}</code>")
+    if it.get("download_state"):
+        lines.append(f"📡 <b>Download state:</b> <code>{escape(str(it.get('download_state')))}</code>")
+    if it.get("download_speed"):
+        lines.append(f"⚡ <b>Download speed:</b> <code>{size(it.get('download_speed'))}/s</code>")
+    if it.get("eta"):
+        lines.append(f"⏳ <b>ETA:</b> <code>{eta_label(it.get('eta'))}</code>")
+    if it.get("cached") is not None:
+        lines.append(f"🚀 <b>Cached:</b> <code>{'yes' if it.get('cached') else 'no'}</code>")
     lines.append(f"📂 <b>Source:</b> {torbox.KINDS[ref[0]][1]}")
     return "\n".join(lines)
 
@@ -687,6 +765,8 @@ async def buttons(uid, chat, ref, it, f=None, drive_url=None):
     elif not one and videos(it):
         row.append(Btn("▶️ Stream", callback_data=f"w|{ref}"))
     rows = [row]
+    if one:
+        rows.append([Btn("📤 Telegram File", callback_data=f"t|{ref}|{one['id']}")])
     if one and is_video(one.get("short_name")):
         rows.append([Btn("ℹ️ Details", callback_data=f"e|{ref}|{one['id']}")])
     if not f and len(files) > 1:
@@ -894,12 +974,15 @@ async def send_playlist(uid, chat, ref, file_id):
     await send_m3u(chat, " ".join(str(f["short_name"]).split()) + ".m3u", lines)
 
 
-async def queue_video(uid, chat, ref, file_id):
-    f = next((f for f in videos(await video_item(uid, ref)) if f["id"] == file_id), None)
+async def queue_telegram_file(uid, chat, ref, file_id):
+    """Queue any TorBox file (video, audio, archive or document) for Telegram."""
+    it = await video_item(uid, ref)
+    f = next((f for f in it["files"] if f["id"] == file_id), None)
     if not f:
-        raise ValueError("Video not found")
-    if int(f.get("size") or 0) > tgvideo.LIMIT:
-        raise ValueError("Over 2 GB, too big for Telegram. Use the ▶️ Stream button.")
+        raise ValueError("File not found")
+    file_size = int(f.get("size") or 0)
+    if file_size <= 0 or file_size > tgvideo.LIMIT:
+        raise ValueError("This file is empty or larger than Telegram's 2 GB upload limit.")
     if store.one(
         "SELECT 1 FROM transfers WHERE chat=? AND ref=? AND file_id=? AND dest='tg'",
         chat, ref, file_id,
@@ -908,10 +991,10 @@ async def queue_video(uid, chat, ref, file_id):
     store.run(
         "INSERT INTO transfers(uid,chat,account,ref,file_id,name,size,dest) "
         "VALUES(?,?,?,?,?,?,?,'tg')",
-        uid, chat, account(uid), ref, file_id, str(f["short_name"]), int(f["size"]),
+        uid, chat, account(uid), ref, file_id,
+        str(f.get("short_name") or f.get("name") or file_id), file_size,
     )
-    if store.one("SELECT COUNT(*) c FROM transfers WHERE dest='tg'")["c"] > 1:
-        await say(chat, f"📺 <b>Queued for Telegram</b>\n{escape(str(f['short_name']))}")
+    await say(chat, f"📤 <b>Queued for Telegram</b>\n{escape(str(f.get('short_name') or f.get('name') or file_id))}\n{size(file_size)}")
 
 
 async def upload(uid, chat, ref, file_ids=None):
@@ -959,7 +1042,12 @@ async def upload(uid, chat, ref, file_ids=None):
         "UPDATE batches SET total=total+? WHERE uid=? AND chat=? AND ref=?", added, uid, chat, ref
     )
     if added:
-        progress_of[uid, ref] = f"Waiting to mirror {size(total)}"
+        progress_of[uid, ref] = {
+            "name": files[0].get("short_name") or it.get("name") or "Drive batch",
+            "size": int(total), "done": 0, "method": "queued",
+            "began": time(), "queued": added,
+        }
+    return added
 
 
 async def delete_item(uid, ref):
@@ -990,7 +1078,7 @@ async def check_waiting():
                 note = store.one(
                     "SELECT msg FROM notices WHERE chat=? AND ref=?", row["chat"], row["ref"]
                 )
-                text = "⏳ <b>Downloading on TorBox</b>\n" + bar(it.get("progress"))
+                text = download_status_text(it, it.get("name"))
                 if note and shown.get((row["chat"], row["ref"])) != text:
                     shown[row["chat"], row["ref"]] = text
                     await edit(row["chat"], note["msg"], text)
@@ -1022,27 +1110,44 @@ async def transfer(row):
 
     async def progress(done):
         nonlocal last
+        now = time()
+        elapsed = max(1, now - started)
+        speed = done / elapsed
+        remaining = max(0, int((row["size"] - done) / speed)) if speed else 0
+        percent = int(min(100, done * 100 / (row["size"] or 1)))
         if not telegram:
-            state = progress_of.get((row["uid"], row["ref"]))
+            key = (row["uid"], row["ref"])
+            state = progress_of.get(key)
             if isinstance(state, dict):
-                state["done"] = done
+                state.update({
+                    "name": row["name"], "size": int(row["size"]),
+                    "done": int(done), "updated": now,
+                })
+            target = drive_status_messages.get(key)
+            if target and now - drive_status_updated.get(key, 0) >= 5:
+                drive_status_updated[key] = now
+                try:
+                    await edit(target[0], target[1], status_text(state or "Mirroring"))
+                except Exception as exc:
+                    log.info("Drive status update: %s", type(exc).__name__)
             return
-        if time() - last < 10:
+        if now - last < 8 and done < row["size"]:
             return
-        last = time()
+        last = now
         try:
             await status.edit_text(
-                f"{verb}\n\n{title}\n{bar(done / (row['size'] or 1))}\n"
-                f"<code>{size(done)} / {size(row['size'])}</code> · "
-                f"<code>{size(done / (last - started or 1))}/s</code>"
+                f"{verb}\n\n{title}\n{bar(percent)} · <b>{percent}%</b>\n"
+                f"📦 <code>{size(done)} / {size(row['size'])}</code>\n"
+                f"⚡ <code>{size(speed)}/s</code> · ⏳ <code>{eta_label(remaining)}</code>"
             )
         except Exception as e:
             log.info("progress: %s", e)
 
     if telegram:
         url = await torbox.link(key_of(row["account"]), kind, int(item_id), row["file_id"])
-        meta = await media.probe(url)
-        meta["thumb"] = await media.thumbnail(url, meta["duration"])
+        meta = await media.probe(url) if is_video(row["name"]) else {}
+        if is_video(row["name"]):
+            meta["thumb"] = await media.thumbnail(url, meta["duration"])
         await tgvideo.send(
             app, row["chat"], url, row["name"], row["size"], row["name"], progress, meta
         )
@@ -1111,8 +1216,13 @@ async def finish_batch(uid, chat, ref):
     if GD_HOURS and batch["folder"]:
         expire_drive(uid, batch["folder"])
     progress_of.pop((uid, ref), None)
+    status_target = drive_status_messages.get((uid, ref))
     if not link:
-        await say(chat, "❌ <b>Drive mirror failed</b>\nTap ☁️ GDrive to try again.")
+        failure_text = "❌ <b>Drive mirror failed</b>\nTap ☁️ GDrive to try again."
+        if status_target:
+            await edit(status_target[0], status_target[1], failure_text)
+        else:
+            await say(chat, failure_text)
         return
     try:
         kind, item_id = ref.split(":")
@@ -1142,51 +1252,90 @@ async def finish_batch(uid, chat, ref):
                 chat, f"✅ <b>Mirrored</b> {batch['ok']}/{batch['total']}",
                 Markup([[Btn("☁️ Open in Drive", url=link)]]),
             )
+        if status_target:
+            await edit(
+                status_target[0], status_target[1],
+                f"✅ <b>Google Drive mirror completed</b>\n"
+                f"Files: <code>{batch['ok']}/{batch['total']}</code>",
+                Markup([[Btn("☁️ Open in Drive", url=link)]]),
+            )
+            drive_status_messages.pop((uid, ref), None)
+            drive_status_updated.pop((uid, ref), None)
     except Exception as e:
         log.warning("finish: %s", type(e).__name__)
         await say(chat, "✅ <b>Mirrored</b>", Markup([[Btn("☁️ Open in Drive", url=link)]]))
 
 
 def status_text(state):
-    """Popup text. Telegram allows 200 characters."""
+    """Readable Google Drive mirror status for a normal chat message."""
     if not isinstance(state, dict):
-        return state
-    elapsed = int(time() - state["began"])
-    lines = [f"Mirroring with {state['method']}", short(state["name"], 50)]
-    if state["done"]:
-        speed = state["done"] / max(elapsed, 1)
-        left = int((state["size"] - state["done"]) / speed) // 60
-        percent = state["done"] * 100 // (state["size"] or 1)
-        lines.append(f"{percent}% done")
-        lines.append(f"{size(state['done'])} / {size(state['size'])}")
-        lines.append(f"{size(speed)}/s · about {left} min left")
-    else:
-        lines.append(f"Size {size(state['size'])}. No percentage yet.")
-        lines.append(f"Running for {elapsed // 60}m {elapsed % 60}s")
-    return "\n".join(lines)[:200]
+        return f"☁️ <b>{escape(str(state or 'Waiting to mirror'))}</b>"
+    began = float(state.get("began") or time())
+    elapsed = max(1, int(time() - began))
+    total = int(state.get("size") or 0)
+    done = int(state.get("done") or 0)
+    speed = done / elapsed if done else 0
+    percent = int(min(100, done * 100 / total)) if total else 0
+    eta = int((total - done) / speed) if speed > 0 and total > done else 0
+    lines = [
+        f"☁️ <b>Google Drive mirror</b>",
+        f"📄 <b>{escape(short(state.get('name') or 'File', 100))}</b>",
+        f"<code>{escape(str(state.get('method') or 'queued'))}</code>",
+        f"{bar(percent)} · <b>{percent}%</b>",
+    ]
+    if total:
+        lines.append(f"📦 <code>{size(done)} / {size(total)}</code>")
+    lines.append(f"⚡ Speed: <code>{size(speed)}/s</code>" if speed else "⚡ Speed: <code>waiting for transfer</code>")
+    lines.append(f"⏳ ETA: <code>{eta_label(eta)}</code>")
+    return "\n".join(lines)
+
+
+async def drive_status_message(uid, chat, ref, text):
+    key = (uid, ref)
+    target = drive_status_messages.get(key)
+    if target and await edit(target[0], target[1], text):
+        return target[1]
+    message = await say(chat, text)
+    drive_status_messages[key] = (chat, message.id)
+    drive_status_updated[key] = time()
+    return message.id
 
 
 async def tap_drive(query, uid, chat, ref, file_id):
-    """GDrive button: open the link, show progress, or start mirroring."""
+    """GDrive button starts a mirror and shows progress in the chat, not a popup."""
+    await query.answer()
     kind, item_id = parse(uid, ref)
     it = await torbox.item(key_of(account(uid)), kind, item_id)
     if not it or not torbox.ready(it):
-        raise ValueError("Files are not ready")
+        await drive_status_message(uid, chat, ref, "⚠️ <b>Drive mirror unavailable:</b> TorBox files are not ready.")
+        return
     f = next((f for f in it["files"] if f["id"] == file_id), None)
     if drive_link(uid, ref, card_key(it, f)):
         await query.message.edit_reply_markup(await buttons(uid, chat, ref, it, f))
-        await query.answer("Ready. Tap GDrive to open it.")
-    elif store.one(
+        await drive_status_message(uid, chat, ref, "✅ <b>Google Drive copy is ready.</b> Tap the GDrive link on the file card.")
+        return
+    active = store.one(
         "SELECT 1 FROM transfers WHERE uid=? AND ref=? AND dest='drive'", uid, ref
-    ):
-        await query.answer(
-            status_text(progress_of.get((uid, ref), "Waiting to mirror")), show_alert=True
+    )
+    if active:
+        await drive_status_message(
+            uid, chat, ref, status_text(progress_of.get((uid, ref), "Waiting to mirror"))
         )
-    else:
-        await upload(uid, chat, ref, None if file_id is None else {file_id})
-        await query.answer(
-            "Mirroring started. Tap again to see progress. "
-            "The button opens Drive when done.", show_alert=True,
+        return
+    await drive_status_message(
+        uid, chat, ref, "☁️ <b>Preparing Google Drive mirror…</b>\nChecking Drive space and queue."
+    )
+    try:
+        added = await upload(uid, chat, ref, None if file_id is None else {file_id})
+        if not added:
+            await drive_status_message(
+                uid, chat, ref, status_text(progress_of.get((uid, ref), "Already queued or mirrored"))
+            )
+        else:
+            await drive_status_message(uid, chat, ref, status_text(progress_of.get((uid, ref), "Queued")))
+    except Exception as exc:
+        await drive_status_message(
+            uid, chat, ref, f"❌ <b>Google Drive mirror failed</b>\n{escape(str(exc) or type(exc).__name__)}"
         )
 
 
@@ -1387,7 +1536,7 @@ async def status_view(uid):
         kind, item_id = r["ref"].split(":")
         it = await torbox.item(key_of(r["account"]), kind, int(item_id))
         if it:
-            lines.append(f"\n⬇️ {escape(short(it.get('name')))}\n{bar(it.get('progress'))}")
+            lines.append("\n" + download_status_text(it, it.get("name")))
             rows.append([Btn(f"✖ {short(it.get('name'), 30)}", callback_data=f"cd|{r['ref']}")])
     for r in store.all_("SELECT * FROM transfers ORDER BY n"):
         if r["uid"] != uid and not admin(uid):
@@ -1555,6 +1704,34 @@ async def on_button(_, query):
             await query.answer("Preparing GDFlix pack…")
             await process_gdflix_pack(uid, chat, args[0], args[1], query.message.id)
             return
+        if action == "gf":
+            await query.answer("Trying selected GDFlix route…")
+            code, choice = args
+            selection = gdflix_route_choices.get(code)
+            if not selection or selection["uid"] != uid:
+                await edit(chat, query.message.id, "⚠️ This GDFlix route selection expired. Send the file link again.")
+                return
+            if choice == "auto":
+                selected = selection["candidates"]
+            else:
+                prefix = {"gofile": "gofile", "pixeldrain": "pixeldrain", "telegram": "telegram"}.get(choice)
+                selected = [
+                    item for item in selection["candidates"]
+                    if str(item.get("method") or "").lower().startswith(prefix or "__none__")
+                ]
+            if not selected:
+                await edit(chat, query.message.id, "⚠️ That GDFlix mirror is no longer available. Send the file link again.")
+                gdflix_route_choices.pop(code, None)
+                return
+            gdflix_route_choices.pop(code, None)
+            try:
+                await add_gdflix_routes(
+                    uid, chat, selected, selection["source"], selection["mirror"],
+                    (query.message.id, [True]),
+                )
+            except Exception as exc:
+                await edit(chat, query.message.id, f"⚠️ <b>Could not use this route</b>\n{escape(str(exc) or type(exc).__name__)}")
+            return
         if action in ("g", "m"):
             file_id = int(args[1]) if action == "m" else None
             await tap_drive(query, uid, chat, args[0], file_id)
@@ -1611,7 +1788,7 @@ async def on_button(_, query):
         elif action == "w":
             await watch_menu(uid, chat, args[0])
         elif action == "t":
-            await queue_video(uid, chat, args[0], int(args[1]))
+            await queue_telegram_file(uid, chat, args[0], int(args[1]))
         elif action == "p":
             await send_playlist(uid, chat, args[0], int(args[1]))
         elif action == "u":
@@ -1627,6 +1804,89 @@ async def on_button(_, query):
 
 
 # ---------- messages ----------
+async def download_ytdlp_to_telegram(chat, url):
+    """Download one public media URL with yt-dlp and upload it to Telegram."""
+    status = await say(chat, "🔎 <b>yt-dlp</b>\nValidating the public media URL…")
+    loop = asyncio.get_running_loop()
+    last_hook = [0.0]
+
+    def hook(data):
+        now = time()
+        state = data.get("status")
+        if state not in ("downloading", "finished") or (state != "finished" and now - last_hook[0] < 3):
+            return
+        last_hook[0] = now
+        downloaded = int(data.get("downloaded_bytes") or 0)
+        total = int(data.get("total_bytes") or data.get("total_bytes_estimate") or 0)
+        speed = float(data.get("speed") or 0)
+        eta = data.get("eta")
+        percent = int(min(100, downloaded * 100 / total)) if total else 0
+        text = (
+            "⬇️ <b>yt-dlp downloading</b>\n"
+            f"{bar(percent)} · <b>{percent}%</b>\n"
+            f"📦 <code>{size(downloaded)} / {size(total) if total else 'unknown'}</code>\n"
+            f"⚡ <code>{size(speed)}/s</code> · ⏳ <code>{eta_label(eta)}</code>"
+        )
+        loop.call_soon_threadsafe(
+            lambda: asyncio.create_task(edit(chat, status.id, text))
+        )
+
+    try:
+        with TemporaryDirectory(prefix="torbox-ytdlp-") as folder:
+            await edit(chat, status.id, "⬇️ <b>yt-dlp downloading</b>\nStarting extractor…")
+            path, info = await asyncio.to_thread(ytdlp_support.download, url, folder, hook)
+            file_size = path.stat().st_size
+            if file_size > tgvideo.LIMIT:
+                raise ValueError("Downloaded file exceeds Telegram's 2 GB upload limit.")
+            title = str(info.get("title") or path.name)
+            caption = f"🎬 <b>{escape(title[:180])}</b>\n📦 <code>{size(file_size)}</code> · {escape(str(info.get('extractor') or 'yt-dlp'))}"
+            await edit(
+                chat, status.id,
+                "📤 <b>yt-dlp download complete</b>\n"
+                f"<code>{escape(path.name[:180])}</code>\n"
+                f"📦 <code>{size(file_size)}</code>\nUploading to Telegram…",
+            )
+            last_upload = [0.0]
+            began = time()
+
+            async def upload_progress(current, total):
+                now = time()
+                if now - last_upload[0] < 4 and current < total:
+                    return
+                last_upload[0] = now
+                percent = int(current * 100 / (total or file_size))
+                speed = current / max(1, now - began)
+                remaining = max(0, int(((total or file_size) - current) / speed)) if speed else 0
+                await edit(
+                    chat, status.id,
+                    "📤 <b>Uploading to Telegram</b>\n"
+                    f"{bar(percent)} · <b>{percent}%</b>\n"
+                    f"📦 <code>{size(current)} / {size(total or file_size)}</code>\n"
+                    f"⚡ <code>{size(speed)}/s</code> · ⏳ <code>{eta_label(remaining)}</code>",
+                )
+
+            if path.suffix.lower() in VIDEO:
+                await app.send_video(
+                    chat, str(path), caption=caption, supports_streaming=True,
+                    progress=upload_progress,
+                )
+            else:
+                await app.send_document(
+                    chat, str(path), caption=caption,
+                    progress=upload_progress,
+                )
+            await edit(
+                chat, status.id,
+                f"✅ <b>yt-dlp finished</b>\n{escape(title[:180])}\n📦 <code>{size(file_size)}</code>",
+            )
+    except Exception as exc:
+        detail = str(exc).split("?", 1)[0][:220]
+        await edit(
+            chat, status.id,
+            f"⚠️ <b>yt-dlp failed</b>\n{escape(detail or type(exc).__name__)}",
+        )
+
+
 HELP = """<b>TorBox Mirror</b>
 
 Send a magnet, link, <code>.torrent</code> or <code>.nzb</code> in private chat.
@@ -1634,6 +1894,7 @@ Send a magnet, link, <code>.torrent</code> or <code>.nzb</code> in private chat.
 <b>Commands</b> (with a link, or as a reply to one)
 /add or /mirror · get the links
 /extract · export GDFlix direct links (reply to a message or include multiple links)
+/ytdlp URL · download one public media URL to Telegram
 /list · your items
 /status · running tasks, with cancel
 /stats · usage
@@ -1734,6 +1995,13 @@ async def on_message(_, message):
             if not source_text and message.reply_to_message:
                 source_text = message.reply_to_message.text or message.reply_to_message.caption or ""
             await extract_gdflix_manifest(chat, source_text)
+        elif command in ("/ytdlp", "/yt"):
+            media_url = find_link(arg)
+            if not media_url and message.reply_to_message:
+                media_url = find_link(message.reply_to_message.text or message.reply_to_message.caption or "")
+            if not media_url:
+                raise ValueError("Use /ytdlp followed by one public media URL.")
+            await download_ytdlp_to_telegram(chat, media_url)
         elif command == "/list":
             view = await list_menu(uid)
             await say(chat, view[0], view[1])
