@@ -10,6 +10,26 @@ Send `/help` to the bot for commands. `data/` holds keys and tokens: keep it pri
 
 ## GDFlix links
 
-Send a GDFlix `/file/...` link to the bot in private chat (or use `/add` with the link). The bot tries GDFlix Quick DL first and the Fast Cloud route as a fallback, then submits the resolved download URL to TorBox as a Web Download. The resolver dependency is included in `requirements.txt`.
+Send a GDFlix `/file/...` link or `/pack/...` link in the bot's private chat (or use `/add` with the link).
+
+- **File links:** the bot tries Quick DL first and Fast Cloud as a fallback, then submits the resolved URL to TorBox as a Web Download.
+- **Pack links:** the bot reads the pack's file list and offers two choices:
+  - **Add files separately:** each pack file is resolved and added to TorBox as its own Web Download.
+  - **Add the whole pack as one ZIP:** the bot streams a ZIP from this server and submits that ZIP URL to TorBox as a single Web Download. ZIP creation streams the files and does not need to save the full archive on disk.
+
+### ZIP mode setup
+
+ZIP mode requires `PUBLIC_URL` in `config.env` to be the public address of this bot's HTTP server, reachable by TorBox. For example:
+
+```env
+PUBLIC_URL=http://YOUR_SERVER_IP:8080
+WEB_PORT=8080
+```
+
+Use your HTTPS domain instead if you have a reverse proxy configured. Make sure the server firewall allows incoming traffic to that address and port. Without `PUBLIC_URL`, individual-file mode still works, but pack ZIP mode is disabled.
+
+### Progress
+
+The bot updates the status message while it checks the GDFlix page, tries Quick DL/Fast Cloud, adds the item to TorBox, and waits for TorBox's download progress. Pack operations also show the file count and any members that fail.
 
 After updating an existing deployment, rebuild the container with `sudo docker compose up -d --build`.
