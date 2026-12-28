@@ -106,17 +106,19 @@ async def add(key, kind, field, value):
         raise TorBoxError("TorBox gave no item id. It may be queued: check your TorBox dashboard.")
     return int(item_id)
 
-async def hoster_for(key, url):
-    """Return the current TorBox hoster record matching a URL, if any."""
-    host = (urlparse(str(url)).hostname or "").lower().rstrip(".")
-    if not host:
-        return None
+async def hoster_list(key):
+    """Fetch TorBox's current WebDL hoster allowlist once for a fallback run."""
     records = await api(key, "GET", "webdl/hosters")
     if isinstance(records, dict):
         records = records.get("hosters") or records.get("data") or []
-    if not isinstance(records, list):
-        return None
+    return records if isinstance(records, list) else []
 
+
+def find_hoster(records, url):
+    """Return the matching TorBox hoster record from a previously fetched list."""
+    host = (urlparse(str(url)).hostname or "").lower().rstrip(".")
+    if not host:
+        return None
     for record in records:
         if not isinstance(record, dict):
             continue
@@ -137,3 +139,8 @@ async def hoster_for(key, url):
                 except Exception:
                     continue
     return None
+
+
+async def hoster_for(key, url):
+    """Return the current TorBox hoster record matching a URL, if any."""
+    return find_hoster(await hoster_list(key), url)
