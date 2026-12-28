@@ -15,6 +15,7 @@ from pyrogram.types import InlineKeyboardButton as Btn
 from pyrogram.types import InlineKeyboardMarkup as Markup
 
 import drive
+import gdflix
 import media
 import mirror
 import store
@@ -221,7 +222,15 @@ def fix_link(text):
 
 
 async def read_input(message, uid, text, mirror, chat, live=None):
+    original_text = text
     text = fix_link(text)
+    if not message.document and gdflix.is_gdflix_url(text):
+        direct_url = await gdflix.resolve(text)
+        await add_item(
+            uid, chat, "w", "link", (None, direct_url),
+            torbox.source_id(original_text), mirror, live,
+        )
+        return
     doc = message.document
     if doc:
         name = (doc.file_name or "").lower()
