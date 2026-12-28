@@ -22,6 +22,8 @@ def validate_public_url(url):
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError("Send a public http(s) video or media URL.")
     host = parsed.hostname.rstrip(".").lower()
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("URLs with embedded usernames or passwords are not supported.")
     if host in ("localhost", "localhost.localdomain") or host.endswith(".local"):
         raise ValueError("Local/private network URLs are not allowed.")
     try:
