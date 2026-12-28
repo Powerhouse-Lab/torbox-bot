@@ -23,7 +23,7 @@ _HEADERS = {
     "Connection": "keep-alive",
 }
 _KEY_RE = re.compile(
-    r'formData\\.append\\(\\s*["\\']key["\\']\\s*,\\s*["\\']([A-Fa-f0-9]{16,})["\\']',
+    r"""formData\.append\(\s*["']key["']\s*,\s*["']([A-Fa-f0-9]{16,})["']""",
     re.I,
 )
 
@@ -58,7 +58,7 @@ def is_gdflix_url(value):
         parsed = urlparse(str(value))
         host = (parsed.hostname or "").lower()
         return parsed.scheme in ("http", "https") and (
-            "gdflix." in host or "gdlink." in host
+            host.startswith("gdflix.") or ".gdflix." in host or host.startswith("gdlink.") or ".gdlink." in host
         )
     except Exception:
         return False
@@ -68,7 +68,7 @@ def _page_key(html):
     found = _KEY_RE.search(html or "")
     if found:
         return found.group(1)
-    found = re.search(r'["\\']key["\\']\\s*[,=:]\\s*["\\']([A-Fa-f0-9]{16,})["\\']', html or "", re.I)
+    found = re.search(r"""["']key["']\s*[,=:]\s*["']([A-Fa-f0-9]{16,})["']""", html or "", re.I)
     return found.group(1) if found else None
 
 
