@@ -239,39 +239,71 @@ def fix_link(text):
 
 
 async def resolve_gdflix_for_torbox(uid, source_url, progress=None):
-    """Try every public GDFlix route and select the first TorBox-supported host."""
+    """Return public GDFlix routes, with advertised TorBox hosts tried first.
+
+    TorBox documents that its public hoster list is incomplete. Therefore an
+    unlisted host must still be attempted; the create-web-download response is
+    the final authority on whether TorBox accepts it.
+    """
     resolution = await gdflix.resolve_candidates(source_url, progress=progress)
     candidates = resolution.get("candidates", []) if isinstance(resolution, dict) else []
     diagnostics = resolution.get("diagnostics", []) if isinstance(resolution, dict) else []
     if not candidates:
-        detail = " ".join(diagnostics[:4])
+        detail = "; ".join(diagnostics[:4])
         raise gdflix.GDFlixError(
-            "GDFlix did not expose a public direct-file URL."
+            "GDFlix did not expose a usable public route."
             + (f" Diagnostic: {detail}" if detail else "")
         )
 
-    records = await torbox.hoster_list(key_of(account(uid)))
+    try:
+        records = await torbox.hoster_list(key_of(account(uid)))
+    except Exception as exc:
+        log.warning("TorBox hoster list unavailable (%s); trying extracted routes anyway", type(exc).__name__)
+        records = []
+
+    listed, unlisted = [], []
+    for candidate in candidates:
+        host = (urlparse(candidate["url"]).hostname or "").lower()
+        (listed if torbox.find_hoster(records, candidate["url"]) else unlisted).append(candidate)
+    ordered = listed + unlisted
+    if progress and unlisted:
+        await progress(
+            "Trying all extracted routes; TorBox's published hoster list is not exhaustive."
+        )
+    return ordered
+
+
+async def add_gdflix_routes(uid, chat, candidates, source_url, mirror, live=None):
+    """Try each extracted route with TorBox, including hosts absent from its list."""
     rejected = []
     for candidate in candidates:
         direct_url = candidate["url"]
         method = candidate["method"]
-        record = torbox.find_hoster(records, direct_url)
-        if record:
-            if progress:
-                await progress(f"Using {method}; its final host is supported by TorBox.")
-            return direct_url
         host = (urlparse(direct_url).hostname or "unknown host").lower()
-        rejected.append(f"{method}: {host}")
+        try:
+            await add_item(
+                uid, chat, "w", "link", (None, direct_url),
+                torbox.source_id(source_url), mirror, live,
+            )
+            if live:
+                await edit(
+                    chat, live[0],
+                    f"✅ <b>GDFlix route accepted by TorBox</b>\n"
+                    f"Method: <code>{escape(method)}</code>\n"
+                    f"Host: <code>{escape(host)}</code>",
+                )
+            return direct_url
+        except torbox.TorBoxError as exc:
+            message = str(exc).lower()
+            if "unsupported_site" not in message and "not supported" not in message:
+                raise
+            rejected.append(f"{method} ({host})")
+            log.info("TorBox rejected GDFlix route %s at %s as unsupported", method, host)
 
-    details = "; ".join(rejected[:6])
-    if len(rejected) > 6:
-        details += f"; and {len(rejected) - 6} more"
-    mirror_notes = "; ".join(diagnostics[:4])
-    if mirror_notes:
-        details = f"{details}; {mirror_notes}" if details else mirror_notes
+    attempted = "; ".join(rejected[:8]) or "no routes"
     raise ValueError(
-        "GDFlix links were extracted, but none of the available public routes is on TorBox's supported-host list. "
-        f"Checked: {details}. Login-only routes require a GDFlix browser/account session; Telegram routes must be public message links supported by TorBox."
+        "TorBox did not accept any extracted GDFlix route. "
+        f"Attempted: {attempted}. The hoster list is only a guide; TorBox rejected these submissions."
     )
 
 
@@ -317,9 +349,9 @@ async def read_input(message, uid, text, mirror, chat, live=None, progress=None)
             return
 
         await update("🌐 <b>Opening GDFlix file page…</b>")
-        direct_url = await resolve_gdflix_for_torbox(uid, text, progress=gd_progress)
-        await update("✅ <b>GDFlix route selected.</b> Submitting to TorBox…")
-        await add_gdflix_item(uid, chat, direct_url, original_text, mirror, live)
+        candidates = await resolve_gdflix_for_torbox(uid, text, progress=gd_progress)
+        await update("✅ <b>GDFlix routes extracted.</b> Trying TorBox automatically…")
+        await add_gdflix_routes(uid, chat, candidates, original_text, mirror, live)
         return
 
     doc = message.document
@@ -385,10 +417,10 @@ async def process_gdflix_pack(uid, chat, code, mode, msg_id):
                         f"<code>{escape(name[:120])}</code>\n{escape(stage)}"
                     )
                 try:
-                    direct_url = await resolve_gdflix_for_torbox(uid, member["url"], progress=item_progress)
-                    await item_progress("Submitting the TorBox-supported route…")
-                    await add_gdflix_item(
-                        uid, chat, direct_url, member["url"], mirror_too
+                    candidates = await resolve_gdflix_for_torbox(uid, member["url"], progress=item_progress)
+                    await item_progress("Trying extracted routes with TorBox…")
+                    await add_gdflix_routes(
+                        uid, chat, candidates, member["url"], mirror_too
                     )
                     added += 1
                 except Exception as exc:
@@ -427,7 +459,10 @@ async def process_gdflix_pack(uid, chat, code, mode, msg_id):
                     f"<code>{escape(name[:120])}</code>\n{escape(stage)}"
                 )
             try:
-                direct_url = await resolve_gdflix_for_torbox(uid, member["url"], progress=zip_progress)
+                candidates = await resolve_gdflix_for_torbox(uid, member["url"], progress=zip_progress)
+                # The bot server fetches these source links to build the ZIP;
+                # TorBox's WebDL hoster list does not govern that server-side fetch.
+                direct_url = candidates[0]["url"]
                 zip_files.append({"name": name, "url": direct_url})
             except Exception as exc:
                 detail = str(exc) if isinstance(exc, (gdflix.GDFlixError, torbox.TorBoxError, ValueError)) else type(exc).__name__
