@@ -7,3 +7,4 @@ google-auth-oauthlib
 aiohttp
 curl-cffi
 zipstream-ng
+yt-dlp[default]
