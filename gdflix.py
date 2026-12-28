@@ -276,7 +276,7 @@ def _instant_direct(session, instant_url, referer, progress=None):
     body = response.text or ""
     if not candidate:
         match = re.search(
-            r"""window\\.location\\.href\\s*=\\s*["']([^"']+)["']""",
+            r"""window\.location\.href\s*=\s*["']([^"']+)["']""",
             body,
             re.I,
         )
@@ -301,7 +301,7 @@ def _instant_direct(session, instant_url, referer, progress=None):
 
     if not candidate:
         match = re.search(
-            r"""https?://[^\s"'<>]*(?:video-downloads\\.googleusercontent\\.com|storage\\.googleapis\\.com)[^\s"'<>]+""",
+            r"""https?://[^\s"'<>]*(?:video-downloads\.googleusercontent\.com|storage\.googleapis\.com)[^\s"'<>]+""",
             body,
             re.I,
         )
@@ -328,8 +328,8 @@ def _cloud_result_direct(session, result_page, task_url, progress=None):
             return direct
     # Some GDFlix cloud pages embed the public CDN URL in page scripts.
     for pattern in (
-        r"""https?://[^\s"'<>]*video-downloads\\.googleusercontent\\.com[^\s"'<>]+""",
-        r"""https?://[^\s"'<>]*storage\\.googleapis\\.com[^\s"'<>]+""",
+        r"""https?://[^\s"'<>]*video-downloads\.googleusercontent\.com[^\s"'<>]+""",
+        r"""https?://[^\s"'<>]*storage\.googleapis\.com[^\s"'<>]+""",
     ):
         match = re.search(pattern, result_page.text or "", re.I)
         if match:
