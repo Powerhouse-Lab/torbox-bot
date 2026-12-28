@@ -1263,7 +1263,18 @@ async def finish_batch(uid, chat, ref):
             drive_status_updated.pop((uid, ref), None)
     except Exception as e:
         log.warning("finish: %s", type(e).__name__)
-        await say(chat, "✅ <b>Mirrored</b>", Markup([[Btn("☁️ Open in Drive", url=link)]]))
+        failure_text = (
+            f"✅ <b>Drive upload completed</b>\n"
+            f"Files: <code>{batch['ok']}/{batch['total']}</code>\n"
+            "The Drive link is ready, but the file card could not be refreshed."
+        )
+        if status_target:
+            await edit(
+                status_target[0], status_target[1], failure_text,
+                Markup([[Btn("☁️ Open in Drive", url=link)]]),
+            )
+        else:
+            await say(chat, failure_text, Markup([[Btn("☁️ Open in Drive", url=link)]]))
 
 
 def status_text(state):
