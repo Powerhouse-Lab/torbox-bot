@@ -12,6 +12,8 @@ Send `/help` to the bot for commands. `data/` holds keys and tokens: keep it pri
 
 Send a GDFlix `/file/...` link or `/pack/...` link in the bot's private chat (or use `/add` with the link).
 
+For direct-link extraction without adding anything to TorBox, use `/extract` followed by one or more GDFlix links, or reply to a message containing links with `/extract`. It expands pack links, resolves the individual files, and sends a TXT link list plus a CSV manifest showing successes and failures. Up to 30 source links and 150 files are allowed per extraction.
+
 - **File links:** the bot tries Quick DL first and Fast Cloud as a fallback, then submits the resolved URL to TorBox as a Web Download.
 - **Pack links:** the bot reads the pack's file list and offers two choices:
   - **Add files separately:** each pack file is resolved and added to TorBox as its own Web Download.
@@ -27,6 +29,10 @@ WEB_PORT=8080
 ```
 
 Use your HTTPS domain instead if you have a reverse proxy configured. Make sure the server firewall allows incoming traffic to that address and port. Without `PUBLIC_URL`, individual-file mode still works, but pack ZIP mode is disabled.
+
+### TorBox host support
+
+TorBox only accepts web downloads from sites in its current supported-hoster list. A direct link can open in a browser and still be rejected by TorBox. When TorBox rejects a GDFlix result as an unsupported site, the bot now reports the final hostname and checks TorBox's live hoster list. Use `/extract` to export the resolved links independently of TorBox.
 
 ### Progress
 
