@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 from datetime import date, datetime, timezone
 from html import escape
@@ -46,6 +47,7 @@ CARD_HOURS = float(environ.get("CARD_DELETE_HOURS") or 0)
 DAILY_GB = float(environ.get("DAILY_GB_LIMIT") or 0)
 LOW_GB = float(environ.get("LOW_SPACE_GB") or 5)
 running = {}  # transfer row number -> task, so it can be cancelled
+pack_running = set()  # GDFlix pack callback ids currently being processed
 cdn_cache = {}  # code -> (TorBox url, time fetched)
 VIDEO = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".wmv", ".flv")
 
@@ -125,7 +127,10 @@ def short(name, length=40):
 
 
 def bar(fraction):
-    done = int(max(0, min(float(fraction or 0), 1)) * 10)
+    value = float(fraction or 0)
+    if value > 1:
+        value /= 100
+    done = int(max(0, min(value, 1)) * 10)
     return "▰" * done + "▱" * (10 - done) + f" {done * 10}%"
 
 
@@ -194,16 +199,25 @@ async def add_item(uid, chat, kind, field, value, src, mirror, live=None):
 
 async def handle_input(message, uid, text, mirror, chat):
     began = time()
-    notice = await say(chat, "⏳ <b>Processing…</b>")
-    used = []  # filled when the message turns into the card or the progress line
+    notice = await say(chat, "🔎 <b>Checking your link…</b>")
+    used = []
+
+    async def report(status):
+        await edit(chat, notice.id, status)
+
     try:
-        await read_input(message, uid, text, mirror, chat, (notice.id, used))
+        await read_input(
+            message, uid, text, mirror, chat, (notice.id, used), report
+        )
+    except Exception as exc:
+        used.append(True)
+        await edit(chat, notice.id, f"⚠️ <b>Could not process link</b>\n{escape(str(exc) or type(exc).__name__)}")
     finally:
         if not used:
             try:
                 await notice.delete()
-            except Exception as e:
-                log.info("delete notice: %s", type(e).__name__)
+            except Exception as exc:
+                log.info("delete notice: %s", type(exc).__name__)
         log.info("input handled in %.1fs", time() - began)
 
 
@@ -221,16 +235,56 @@ def fix_link(text):
     return f"https://downloads.sourceforge.net/project/{project}/{file}"
 
 
-async def read_input(message, uid, text, mirror, chat, live=None):
+async def read_input(message, uid, text, mirror, chat, live=None, progress=None):
     original_text = text
     text = fix_link(text)
+
+    async def update(status):
+        if progress:
+            await progress(status)
+        elif live:
+            await edit(chat, live[0], status)
+
+    async def gd_progress(stage):
+        await update(f"🌐 <b>GDFlix:</b> {escape(stage)}")
+
     if not message.document and gdflix.is_gdflix_url(text):
-        direct_url = await gdflix.resolve(text)
+        clean_path = text.split("?", 1)[0].lower()
+        if "/pack/" in clean_path:
+            await update("📦 <b>Reading GDFlix pack contents…</b>")
+            title, members = await gdflix.list_pack(text, progress=gd_progress)
+            code = token_urlsafe(9)
+            store.run(
+                "INSERT OR REPLACE INTO gdflix_packs VALUES(?,?,?,?,?,?,?,?)",
+                code, uid, chat, original_text, title,
+                json.dumps(members, ensure_ascii=False), int(mirror), time() + 1800,
+            )
+            markup = Markup([
+                [Btn(f"📄 Add {len(members)} files separately", callback_data=f"gp|{code}|files")],
+                [Btn("📦 Add the whole pack as one ZIP", callback_data=f"gp|{code}|zip")],
+                [Btn("✖ Cancel", callback_data=f"gp|{code}|cancel")],
+            ])
+            prompt = (
+                f"📦 <b>GDFlix pack found</b>\n<b>{escape(title)}</b>\n"
+                f"Files: <code>{len(members)}</code>\n\n"
+                "Choose how to add this pack to TorBox:"
+            )
+            if live:
+                live[1].append(True)
+                await edit(chat, live[0], prompt, markup)
+            else:
+                await say(chat, prompt, markup)
+            return
+
+        await update("🌐 <b>Opening GDFlix file page…</b>")
+        direct_url = await gdflix.resolve(text, progress=gd_progress)
+        await update("✅ <b>GDFlix link resolved.</b> Submitting to TorBox…")
         await add_item(
             uid, chat, "w", "link", (None, direct_url),
             torbox.source_id(original_text), mirror, live,
         )
         return
+
     doc = message.document
     if doc:
         name = (doc.file_name or "").lower()
@@ -240,10 +294,13 @@ async def read_input(message, uid, text, mirror, chat, live=None):
         kind = "u" if name.endswith(".nzb") else "t"
         await add_item(uid, chat, kind, "file", (name, data), torbox.source_id(data.hex()), mirror, live)
         return
+
+    await update("📨 <b>Sending link to TorBox…</b>")
     path = text.split("?")[0].lower()
     if text.startswith("magnet:?"):
         await add_item(uid, chat, "t", "magnet", (None, text), torbox.source_id(text), mirror, live)
     elif path.endswith(".torrent"):
+        await update("⬇️ <b>Fetching torrent file…</b>")
         async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
             res = await client.get(text)
             res.raise_for_status()
@@ -251,6 +308,124 @@ async def read_input(message, uid, text, mirror, chat, live=None):
     else:
         kind = "u" if path.endswith(".nzb") else "w"
         await add_item(uid, chat, kind, "link", (None, text), torbox.source_id(text), mirror, live)
+
+
+async def process_gdflix_pack(uid, chat, code, mode, msg_id):
+    row = store.one(
+        "SELECT * FROM gdflix_packs WHERE code=? AND expires>?", code, time()
+    )
+    if not row or (row["uid"] != uid and not admin(uid)):
+        raise ValueError("This GDFlix pack selection expired. Send the pack link again.")
+    if code in pack_running:
+        await edit(chat, msg_id, "⏳ <b>This pack is already being processed.</b>")
+        return
+    if mode == "cancel":
+        store.run("DELETE FROM gdflix_packs WHERE code=?", code)
+        await edit(chat, msg_id, "✖ GDFlix pack cancelled.")
+        return
+    if mode not in ("files", "zip"):
+        raise ValueError("Unknown GDFlix pack option")
+
+    pack_running.add(code)
+    try:
+        members = json.loads(row["members"] or "[]")
+        title = row["title"] or "GDFlix Pack"
+        mirror_too = bool(row["mirror"])
+        total = len(members)
+        if not total:
+            raise ValueError("This GDFlix pack contains no files.")
+
+        async def report(text):
+            await edit(chat, msg_id, text)
+
+        if mode == "files":
+            added, failed = 0, []
+            for index, member in enumerate(members, 1):
+                name = str(member.get("name") or f"File {index}")
+                async def item_progress(stage, index=index, name=name):
+                    await report(
+                        f"📄 <b>Adding files separately</b> · <code>{index}/{total}</code>\n"
+                        f"<code>{escape(name[:120])}</code>\n{escape(stage)}"
+                    )
+                try:
+                    direct_url = await gdflix.resolve(member["url"], progress=item_progress)
+                    await item_progress("Submitting resolved link to TorBox…")
+                    await add_item(
+                        uid, chat, "w", "link", (None, direct_url),
+                        torbox.source_id(member["url"]), mirror_too,
+                    )
+                    added += 1
+                except Exception as exc:
+                    detail = str(exc) if isinstance(exc, (gdflix.GDFlixError, torbox.TorBoxError, ValueError)) else type(exc).__name__
+                    failed.append(f"{name}: {detail[:140]}")
+                await report(
+                    f"📄 <b>Adding files separately</b> · <code>{index}/{total}</code>\n"
+                    f"✅ Added: <code>{added}</code> · ⚠️ Failed: <code>{len(failed)}</code>"
+                )
+
+            store.run("DELETE FROM gdflix_packs WHERE code=?", code)
+            summary = (
+                f"✅ <b>GDFlix pack finished</b>\n<code>{escape(title)}</code>\n"
+                f"Added to TorBox: <code>{added}/{total}</code>"
+            )
+            if failed:
+                summary += "\n\n⚠️ <b>Files not added:</b>\n" + "\n".join(
+                    f"• {escape(item[:180])}" for item in failed[:5]
+                )
+                if len(failed) > 5:
+                    summary += f"\n…and {len(failed) - 5} more."
+            await report(summary)
+            return
+
+        if not PUBLIC_URL:
+            raise ValueError(
+                "ZIP mode needs PUBLIC_URL in config.env, set to this bot's public http(s) address."
+            )
+
+        zip_files, failed = [], []
+        for index, member in enumerate(members, 1):
+            name = str(member.get("name") or f"File {index}")
+            async def zip_progress(stage, index=index, name=name):
+                await report(
+                    f"📦 <b>Preparing pack ZIP</b> · <code>{index}/{total}</code>\n"
+                    f"<code>{escape(name[:120])}</code>\n{escape(stage)}"
+                )
+            try:
+                direct_url = await gdflix.resolve(member["url"], progress=zip_progress)
+                zip_files.append({"name": name, "url": direct_url})
+            except Exception as exc:
+                detail = str(exc) if isinstance(exc, (gdflix.GDFlixError, torbox.TorBoxError, ValueError)) else type(exc).__name__
+                failed.append(f"{name}: {detail[:140]}")
+            await report(
+                f"📦 <b>Preparing pack ZIP</b> · <code>{index}/{total}</code>\n"
+                f"✅ Ready: <code>{len(zip_files)}</code> · ⚠️ Failed: <code>{len(failed)}</code>"
+            )
+
+        if not zip_files:
+            raise ValueError("None of the files in this pack could be resolved.")
+        zip_code = token_urlsafe(18)
+        zip_name = re.sub(r"[\\/:*?<>|]+", "_", title).strip(" .") or "GDFlix Pack"
+        store.run(
+            "INSERT OR REPLACE INTO gdflix_zips VALUES(?,?,?,?)",
+            zip_code, zip_name, json.dumps(zip_files, ensure_ascii=False),
+            time() + max(LINK_HOURS, 1) * 3600,
+        )
+        zip_url = f"{PUBLIC_URL}/packs/{zip_code}.zip"
+        await report("📦 <b>ZIP ready.</b> Submitting the archive link to TorBox…")
+        await add_item(
+            uid, chat, "w", "link", (None, zip_url),
+            torbox.source_id(row["source"] + "#zip"), mirror_too,
+            (msg_id, [True]),
+        )
+        store.run("DELETE FROM gdflix_packs WHERE code=?", code)
+        if failed:
+            await say(
+                chat,
+                f"⚠️ ZIP contains <code>{len(zip_files)}/{total}</code> files; "
+                f"<code>{len(failed)}</code> could not be resolved.",
+            )
+    finally:
+        pack_running.discard(code)
 
 
 # ---------- links, upload, delete ----------
@@ -328,6 +503,15 @@ async def resolve(code):
     url = await torbox.link(key_of(row["account"]), kind, int(item_id), row["file_id"])
     cdn_cache[code] = (url, time())
     return url, row["name"]
+
+
+async def resolve_pack_zip(code):
+    row = store.one(
+        "SELECT * FROM gdflix_zips WHERE code=? AND expires>?", code, time()
+    )
+    if not row:
+        return None
+    return json.loads(row["files"]), row["name"]
 
 
 async def deliver(uid, chat, ref, it, mirror_too, msg_id=None):
@@ -877,6 +1061,8 @@ async def cleanup():
         except Exception as e:
             log.warning("drive delete %s: %s", row["file_id"], e)
     store.run("DELETE FROM links WHERE expires<?", time())
+    store.run("DELETE FROM gdflix_packs WHERE expires<?", time())
+    store.run("DELETE FROM gdflix_zips WHERE expires<?", time())
     for row in store.all_("SELECT * FROM expiring WHERE at<=?", time()):
         try:
             await app.delete_messages(row["chat"], row["msg"])
@@ -1147,6 +1333,10 @@ async def on_button(_, query):
         if not allowed(uid, chat):
             raise ValueError("Not authorized")
         action, *args = query.data.split("|")
+        if action == "gp":
+            await query.answer("Preparing GDFlix pack…")
+            await process_gdflix_pack(uid, chat, args[0], args[1], query.message.id)
+            return
         if action in ("g", "m"):
             file_id = int(args[1]) if action == "m" else None
             await tap_drive(query, uid, chat, args[0], file_id)
@@ -1375,7 +1565,7 @@ async def main():
     log.info("Bot started")
     runner = None
     if PUBLIC_URL:
-        runner = await web.start(int(environ.get("WEB_PORT") or 8080), resolve)
+        runner = await web.start(int(environ.get("WEB_PORT") or 8080), resolve, resolve_pack_zip)
     tasks = [asyncio.create_task(worker()), asyncio.create_task(transfer_worker("drive")),
              asyncio.create_task(transfer_worker("tg")),
              asyncio.create_task(health_worker())]
