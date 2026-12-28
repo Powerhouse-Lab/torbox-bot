@@ -46,7 +46,7 @@ def download(url, folder, progress_hook):
     root.mkdir(parents=True, exist_ok=True)
     options = {
         "format": "bv*+ba/b",
-        "outtmpl": str(root / "%(title).120B [%(id)s].%(ext)s"),
+        "outtmpl": str(root / "%(title).120s [%(id)s].%(ext)s"),
         "noplaylist": True,
         "max_downloads": 1,
         "max_filesize": MAX_BYTES,
