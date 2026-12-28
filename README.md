@@ -36,6 +36,6 @@ TorBox only accepts web downloads from sites in its current supported-hoster lis
 
 ### Progress
 
-The bot updates the status message while it checks the GDFlix page, tries Quick DL/Fast Cloud, adds the item to TorBox, and waits for TorBox's download progress. Pack operations also show the file count and any members that fail.
+The bot updates the status message while it checks the GDFlix page, tries Quick/Instant DL and Fast Cloud, checks public PixelDrain/GoFile mirrors, validates the final host against TorBox's live allowlist, adds the selected item, and waits for TorBox's download progress. Pack operations also show the file count and any members that fail.
 
 After updating an existing deployment, rebuild the container with `sudo docker compose up -d --build`.
