@@ -238,6 +238,34 @@ def fix_link(text):
     return f"https://downloads.sourceforge.net/project/{project}/{file}"
 
 
+async def resolve_gdflix_for_torbox(uid, source_url, progress=None):
+    """Try every public GDFlix route and select the first TorBox-supported host."""
+    candidates = await gdflix.resolve_candidates(source_url, progress=progress)
+    if not candidates:
+        raise gdflix.GDFlixError("GDFlix did not expose a public direct-file URL.")
+
+    records = await torbox.hoster_list(key_of(account(uid)))
+    rejected = []
+    for candidate in candidates:
+        direct_url = candidate["url"]
+        method = candidate["method"]
+        record = torbox.find_hoster(records, direct_url)
+        if record:
+            if progress:
+                await progress(f"Using {method}; its final host is supported by TorBox.")
+            return direct_url
+        host = (urlparse(direct_url).hostname or "unknown host").lower()
+        rejected.append(f"{method}: {host}")
+
+    details = "; ".join(rejected[:6])
+    if len(rejected) > 6:
+        details += f"; and {len(rejected) - 6} more"
+    raise ValueError(
+        "GDFlix links were extracted, but none of the available public routes is on TorBox's supported-host list. "
+        f"Checked: {details}. Login-only and Telegram message routes cannot be submitted as ordinary TorBox WebDL URLs."
+    )
+
+
 async def read_input(message, uid, text, mirror, chat, live=None, progress=None):
     original_text = text
     text = fix_link(text)
@@ -280,8 +308,8 @@ async def read_input(message, uid, text, mirror, chat, live=None, progress=None)
             return
 
         await update("🌐 <b>Opening GDFlix file page…</b>")
-        direct_url = await gdflix.resolve(text, progress=gd_progress)
-        await update("✅ <b>GDFlix link resolved.</b> Submitting to TorBox…")
+        direct_url = await resolve_gdflix_for_torbox(uid, text, progress=gd_progress)
+        await update("✅ <b>GDFlix route selected.</b> Submitting to TorBox…")
         await add_gdflix_item(uid, chat, direct_url, original_text, mirror, live)
         return
 
@@ -348,8 +376,8 @@ async def process_gdflix_pack(uid, chat, code, mode, msg_id):
                         f"<code>{escape(name[:120])}</code>\n{escape(stage)}"
                     )
                 try:
-                    direct_url = await gdflix.resolve(member["url"], progress=item_progress)
-                    await item_progress("Submitting resolved link to TorBox…")
+                    direct_url = await resolve_gdflix_for_torbox(uid, member["url"], progress=item_progress)
+                    await item_progress("Submitting the TorBox-supported route…")
                     await add_gdflix_item(
                         uid, chat, direct_url, member["url"], mirror_too
                     )
@@ -390,7 +418,7 @@ async def process_gdflix_pack(uid, chat, code, mode, msg_id):
                     f"<code>{escape(name[:120])}</code>\n{escape(stage)}"
                 )
             try:
-                direct_url = await gdflix.resolve(member["url"], progress=zip_progress)
+                direct_url = await resolve_gdflix_for_torbox(uid, member["url"], progress=zip_progress)
                 zip_files.append({"name": name, "url": direct_url})
             except Exception as exc:
                 detail = str(exc) if isinstance(exc, (gdflix.GDFlixError, torbox.TorBoxError, ValueError)) else type(exc).__name__
