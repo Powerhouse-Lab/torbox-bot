@@ -685,16 +685,19 @@ def _alternate_provider_directs(session, html, page_url, progress=None):
                            "pixeldrain.biz", "pixeldrain.tech", "pixeldrain.dev", "pixeldra.in")
         ):
             normalized = _pixeldrain_urls(absolute)
-            if not normalized:
-                # Some GDFlix mirror buttons are redirect wrappers. Follow the
-                # wrapper and inspect only the final URL; do not log query secrets.
+            if not normalized and is_gdflix_url(absolute):
+                # Only follow a same-provider GDFlix wrapper; do not let a
+                # third-party page direct the bot's server to arbitrary hosts.
                 try:
                     mirror_response = session.get(
                         absolute, headers={**_HEADERS, "Referer": page_url},
                         timeout=30, allow_redirects=True, stream=True,
                     )
                     try:
-                        normalized = _pixeldrain_urls(str(mirror_response.url))
+                        normalized = (
+                            _pixeldrain_urls(str(mirror_response.url))
+                            or _pixeldrain_urls(mirror_response.text or "")
+                        )
                     finally:
                         mirror_response.close()
                 except Exception:
