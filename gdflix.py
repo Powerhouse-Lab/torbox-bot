@@ -630,11 +630,11 @@ def _pixeldrain_urls(value):
 
 
 def _alternate_provider_directs(session, html, page_url, progress=None):
-    """Try public PixelDrain/GoFile mirrors exposed by GDFlix.
+    """Try public PixelDrain, GoFile and Telegram routes exposed by GDFlix.
 
-    A candidate is returned only after an anonymous range request proves it
-    behaves like a direct file URL. Login-only and Telegram message routes are
-    reported as unavailable to TorBox rather than being mistaken for files.
+    PixelDrain share/API routes are normalized for TorBox's native hoster.
+    Public Telegram message links are passed to TorBox's Telegram resolver.
+    Login-only routes are reported as session-dependent.
     """
     candidates, diagnostics, seen = [], [], set()
     anchors = _Anchors()
@@ -882,7 +882,7 @@ def _resolve_sync(url, progress=None, all_candidates=False):
                 unique.append(item)
         if unique:
             if all_candidates:
-                return {"candidates": unique, "diagnostics": diagnostics}
+                return {"candidates": unique, "diagnostics": list(dict.fromkeys(diagnostics))}
             return unique[0]["url"]
 
         detail = " ".join(diagnostics)
