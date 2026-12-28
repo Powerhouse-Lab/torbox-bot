@@ -18,7 +18,7 @@ COPY = ("Content-Type", "Content-Length", "Content-Range", "Accept-Ranges")
 
 def _safe_name(value):
     name = str(value or "file").replace("\\", "_").replace("/", "_")
-    name = re.sub(r'[<>:"|?*\\x00-\\x1f]', "_", name).strip(" .")
+    name = re.sub(r'[<>:"|?*\x00-\x1f]', "_", name).strip(" .")
     return name[:180] or "file"
 
 
