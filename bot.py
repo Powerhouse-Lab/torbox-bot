@@ -285,13 +285,7 @@ async def add_gdflix_routes(uid, chat, candidates, source_url, mirror, live=None
                 uid, chat, "w", "link", (None, direct_url),
                 torbox.source_id(source_url), mirror, live,
             )
-            if live:
-                await edit(
-                    chat, live[0],
-                    f"✅ <b>GDFlix route accepted by TorBox</b>\n"
-                    f"Method: <code>{escape(method)}</code>\n"
-                    f"Host: <code>{escape(host)}</code>",
-                )
+            log.info("TorBox accepted GDFlix route %s at %s", method, host)
             return direct_url
         except torbox.TorBoxError as exc:
             message = str(exc).lower()
