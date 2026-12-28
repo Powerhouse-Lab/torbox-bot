@@ -411,9 +411,8 @@ async def process_gdflix_pack(uid, chat, code, mode, msg_id):
         )
         zip_url = f"{PUBLIC_URL}/packs/{zip_code}.zip"
         await report("📦 <b>ZIP ready.</b> Submitting the archive link to TorBox…")
-        await add_item(
-            uid, chat, "w", "link", (None, zip_url),
-            torbox.source_id(row["source"] + "#zip"), mirror_too,
+        await add_gdflix_item(
+            uid, chat, zip_url, row["source"] + "#zip", mirror_too,
             (msg_id, [True]),
         )
         store.run("DELETE FROM gdflix_packs WHERE code=?", code)
