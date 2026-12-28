@@ -87,7 +87,13 @@ def source_id(text):
 
 
 async def add(key, kind, field, value):
-    data = await api(key, "POST", CREATE[kind], files={field: value}) or {}
+    # TorBox WebDL/link and magnet fields are documented as
+    # application/x-www-form-urlencoded. Only actual uploaded files use multipart.
+    if field == "file":
+        request_data = {"files": {field: value}}
+    else:
+        request_data = {"data": {field: value[1] if isinstance(value, tuple) else value}}
+    data = await api(key, "POST", CREATE[kind], **request_data) or {}
     item_id = (
         data.get("torrent_id") or data.get("usenetdownload_id")
         or data.get("webdownload_id") or data.get("id")
