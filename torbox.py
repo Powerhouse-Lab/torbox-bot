@@ -1,6 +1,7 @@
 from base64 import b32decode
 from hashlib import md5
 from re import search
+from urllib.parse import urlparse
 
 import httpx
 
@@ -102,3 +103,34 @@ async def add(key, kind, field, value):
         raise TorBoxError("TorBox gave no item id. It may be queued: check your TorBox dashboard.")
     return int(item_id)
 
+async def hoster_for(key, url):
+    """Return the current TorBox hoster record matching a URL, if any."""
+    host = (urlparse(str(url)).hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    records = await api(key, "GET", "webdl/hosters")
+    if isinstance(records, dict):
+        records = records.get("hosters") or records.get("data") or []
+    if not isinstance(records, list):
+        return None
+
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        domains = record.get("domains") or []
+        if isinstance(domains, str):
+            domains = [domains]
+        for domain in domains:
+            domain = str(domain).lower().strip().lstrip(".").rstrip(".")
+            if domain and (host == domain or host.endswith("." + domain)):
+                return record
+        pattern = record.get("regex")
+        if pattern:
+            patterns = pattern if isinstance(pattern, list) else [pattern]
+            for expression in patterns:
+                try:
+                    if search(str(expression), host, flags=__import__("re").I):
+                        return record
+                except Exception:
+                    continue
+    return None
