@@ -14,7 +14,7 @@ Send a GDFlix `/file/...` link or `/pack/...` link in the bot's private chat (or
 
 For direct-link extraction without adding anything to TorBox, use `/extract` followed by one or more GDFlix links, or reply to a message containing links with `/extract`. It expands pack links, resolves the individual files, and sends a TXT link list plus a CSV manifest showing successes and failures. Up to 30 source links and 150 files are allowed per extraction.
 
-- **File links:** the bot tries Quick DL first and Fast Cloud as a fallback, then submits the resolved URL to TorBox as a Web Download.
+- **File links:** the bot tries Quick/Instant DL, Fast Cloud, PixelDrain and GoFile mirrors, then checks each public direct URL against TorBox's current supported-hoster list and selects the first compatible route. Login-only GDFlix routes and Telegram message links are reported as unavailable to ordinary TorBox WebDL submissions; they are not falsely treated as direct links.
 - **Pack links:** the bot reads the pack's file list and offers two choices:
   - **Add files separately:** each pack file is resolved and added to TorBox as its own Web Download.
   - **Add the whole pack as one ZIP:** the bot streams a ZIP from this server and submits that ZIP URL to TorBox as a single Web Download. ZIP creation streams the files and does not need to save the full archive on disk.
