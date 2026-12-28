@@ -240,9 +240,15 @@ def fix_link(text):
 
 async def resolve_gdflix_for_torbox(uid, source_url, progress=None):
     """Try every public GDFlix route and select the first TorBox-supported host."""
-    candidates = await gdflix.resolve_candidates(source_url, progress=progress)
+    resolution = await gdflix.resolve_candidates(source_url, progress=progress)
+    candidates = resolution.get("candidates", []) if isinstance(resolution, dict) else []
+    diagnostics = resolution.get("diagnostics", []) if isinstance(resolution, dict) else []
     if not candidates:
-        raise gdflix.GDFlixError("GDFlix did not expose a public direct-file URL.")
+        detail = " ".join(diagnostics[:4])
+        raise gdflix.GDFlixError(
+            "GDFlix did not expose a public direct-file URL."
+            + (f" Diagnostic: {detail}" if detail else "")
+        )
 
     records = await torbox.hoster_list(key_of(account(uid)))
     rejected = []
@@ -260,6 +266,9 @@ async def resolve_gdflix_for_torbox(uid, source_url, progress=None):
     details = "; ".join(rejected[:6])
     if len(rejected) > 6:
         details += f"; and {len(rejected) - 6} more"
+    mirror_notes = "; ".join(diagnostics[:4])
+    if mirror_notes:
+        details = f"{details}; {mirror_notes}" if details else mirror_notes
     raise ValueError(
         "GDFlix links were extracted, but none of the available public routes is on TorBox's supported-host list. "
         f"Checked: {details}. Login-only and Telegram message routes cannot be submitted as ordinary TorBox WebDL URLs."
