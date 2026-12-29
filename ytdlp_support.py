@@ -42,7 +42,7 @@ def validate_public_url(url):
 
 
 def download(url, folder, progress_hook):
-    """Download a single media item; return (path, safe metadata)."""
+    """Download a single media item; return (MP4 path, safe metadata)."""
     validate_public_url(url)
     root = Path(folder)
     root.mkdir(parents=True, exist_ok=True)
@@ -52,7 +52,12 @@ def download(url, folder, progress_hook):
         "noplaylist": True,
         "max_downloads": 1,
         "max_filesize": MAX_BYTES,
-        "merge_output_format": "mp4",
+        # Keep merged source streams in MKV, then convert the final file to MP4.
+        # This also handles single-file WebM downloads via the same converter.
+        "merge_output_format": "mkv",
+        "postprocessors": [
+            {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
+        ],
         "restrictfilenames": True,
         "windowsfilenames": True,
         "quiet": True,
@@ -92,24 +97,25 @@ def download(url, folder, progress_hook):
         except Exception:
             pass
 
+    # Do not accidentally return the original WebM/MKV source stream when
+    # yt-dlp also reports intermediate download paths.
     found = []
     for path in paths:
-        if path.is_file() and path.stat().st_size > 0 and path not in found:
+        if path.suffix.lower() == ".mp4" and path.is_file() and path.stat().st_size > 0 and path not in found:
             found.append(path)
 
     if not found:
         found = [
             path for path in root.iterdir()
-            if path.is_file() and path.stat().st_size > 0
-            and not path.name.endswith((".part", ".ytdl", ".json"))
+            if path.is_file() and path.suffix.lower() == ".mp4" and path.stat().st_size > 0
         ]
     if not found:
-        raise RuntimeError("yt-dlp finished but no media file was created.")
+        raise RuntimeError("yt-dlp finished but no MP4 file was created. Check that FFmpeg is installed and the media can be converted.")
 
     path = max(found, key=lambda item: item.stat().st_size)
     file_size = path.stat().st_size
     if file_size > MAX_BYTES:
-        raise ValueError("The downloaded file is over Telegram's 2 GB upload limit.")
+        raise ValueError("The downloaded MP4 is over Telegram's 2 GB upload limit.")
     return path, {
         "title": str(info.get("title") or path.stem)[:180],
         "duration": int(info.get("duration") or 0),
