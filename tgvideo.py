@@ -82,17 +82,17 @@ async def send(app, chat, url, name, size, caption, progress, meta=None):
         image = BytesIO(meta["thumb"])
         image.name = "thumb.jpg"
         thumb = await app.save_file(image)
+    attributes = [raw.types.DocumentAttributeFilename(file_name=name)]
+    if name.lower().endswith((".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".wmv", ".flv")):
+        attributes.insert(0, raw.types.DocumentAttributeVideo(
+            duration=meta.get("duration", 0), w=meta.get("width", 0),
+            h=meta.get("height", 0), supports_streaming=True,
+        ))
     media = raw.types.InputMediaUploadedDocument(
         file=uploaded,
         thumb=thumb,
-        mime_type=guess_type(name)[0] or "video/mp4",
-        attributes=[
-            raw.types.DocumentAttributeVideo(
-                duration=meta.get("duration", 0), w=meta.get("width", 0),
-                h=meta.get("height", 0), supports_streaming=True,
-            ),
-            raw.types.DocumentAttributeFilename(file_name=name),
-        ],
+        mime_type=guess_type(name)[0] or "application/octet-stream",
+        attributes=attributes,
     )
     await app.invoke(raw.functions.messages.SendMedia(
         peer=await app.resolve_peer(chat), media=media,

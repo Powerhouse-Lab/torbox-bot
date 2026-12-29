@@ -1,6 +1,7 @@
 from base64 import b32decode
 from hashlib import md5
 from re import search
+from urllib.parse import urlparse
 
 import httpx
 
@@ -87,7 +88,16 @@ def source_id(text):
 
 
 async def add(key, kind, field, value):
-    data = await api(key, "POST", CREATE[kind], files={field: value}) or {}
+    # TorBox WebDL links use x-www-form-urlencoded. Torrent and Usenet
+    # endpoints require multipart/form-data for both file and link/magnet fields.
+    raw = value[1] if isinstance(value, tuple) else value
+    if field == "file":
+        request_data = {"files": {field: value}}
+    elif kind in ("t", "u"):
+        request_data = {"files": {field: (None, raw)}}
+    else:
+        request_data = {"data": {field: raw}}
+    data = await api(key, "POST", CREATE[kind], **request_data) or {}
     item_id = (
         data.get("torrent_id") or data.get("usenetdownload_id")
         or data.get("webdownload_id") or data.get("id")
@@ -96,3 +106,41 @@ async def add(key, kind, field, value):
         raise TorBoxError("TorBox gave no item id. It may be queued: check your TorBox dashboard.")
     return int(item_id)
 
+async def hoster_list(key):
+    """Fetch TorBox's current WebDL hoster allowlist once for a fallback run."""
+    records = await api(key, "GET", "webdl/hosters")
+    if isinstance(records, dict):
+        records = records.get("hosters") or records.get("data") or []
+    return records if isinstance(records, list) else []
+
+
+def find_hoster(records, url):
+    """Return the matching TorBox hoster record from a previously fetched list."""
+    host = (urlparse(str(url)).hostname or "").lower().rstrip(".")
+    if not host:
+        return None
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+        domains = record.get("domains") or []
+        if isinstance(domains, str):
+            domains = [domains]
+        for domain in domains:
+            domain = str(domain).lower().strip().lstrip(".").rstrip(".")
+            if domain and (host == domain or host.endswith("." + domain)):
+                return record
+        pattern = record.get("regex")
+        if pattern:
+            patterns = pattern if isinstance(pattern, list) else [pattern]
+            for expression in patterns:
+                try:
+                    if search(str(expression), host, flags=__import__("re").I):
+                        return record
+                except Exception:
+                    continue
+    return None
+
+
+async def hoster_for(key, url):
+    """Return the current TorBox hoster record matching a URL, if any."""
+    return find_hoster(await hoster_list(key), url)

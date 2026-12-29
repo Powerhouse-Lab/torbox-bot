@@ -33,6 +33,13 @@ CREATE TABLE IF NOT EXISTS added(uid INTEGER, ref TEXT, day TEXT, bytes INTEGER)
 CREATE TABLE IF NOT EXISTS traffic(uid INTEGER, kind TEXT, bytes INTEGER);
 CREATE TABLE IF NOT EXISTS expiring(chat INTEGER, msg INTEGER, at REAL);
 CREATE TABLE IF NOT EXISTS drive_files(uid INTEGER, file_id TEXT PRIMARY KEY, delete_at REAL);
+CREATE TABLE IF NOT EXISTS gdflix_packs(
+  code TEXT PRIMARY KEY, uid INTEGER, chat INTEGER, source TEXT, title TEXT,
+  members TEXT, mirror INTEGER, expires REAL
+);
+CREATE TABLE IF NOT EXISTS gdflix_zips(
+  code TEXT PRIMARY KEY, name TEXT, files TEXT, expires REAL
+);
 """)
 
 
