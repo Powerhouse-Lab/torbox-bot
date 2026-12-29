@@ -1,12 +1,13 @@
-"""Public-media downloader wrapper using yt-dlp.
+""""Public-media downloader wrapper using yt-dlp.
 
 Downloads one public URL into a caller-provided temporary directory. No browser
-cookies or credentials are loaded. The caller is responsible for deleting the
-temporary directory after sending the resulting file.
+cookies or credentials are loaded. Non-MP4 video files are explicitly converted
+to H.264/AAC MP4 with FFmpeg before they are returned to the Telegram uploader.
 """
 
 import ipaddress
 import socket
+import subprocess
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -14,6 +15,9 @@ from yt_dlp import YoutubeDL
 
 
 MAX_BYTES = 2000 * 1024 * 1024
+MEDIA_EXTENSIONS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".flv", ".avi", ".ts", ".3gp",
+}
 
 
 def validate_public_url(url):
@@ -33,7 +37,11 @@ def validate_public_url(url):
         try:
             addresses = [
                 ipaddress.ip_address(row[4][0])
-                for row in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+                for row in socket.getaddrinfo(
+                    host,
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                    type=socket.SOCK_STREAM,
+                )
             ]
         except OSError:
             raise ValueError("The media host could not be resolved.") from None
@@ -41,8 +49,48 @@ def validate_public_url(url):
         raise ValueError("The media URL must point to a public internet host.")
 
 
+def _make_mp4(source):
+    """Return an MP4 path, transcoding non-MP4 video with FFmpeg if needed."""
+    source = Path(source)
+    if source.suffix.lower() == ".mp4":
+        return source
+
+    output = source.with_suffix(".mp4")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                "-i", str(source),
+                "-map", "0:v:0",
+                "-map", "0:a:0?",
+                "-sn", "-dn",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart",
+                str(output),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+    except FileNotFoundError:
+        raise RuntimeError("FFmpeg is missing. Rebuild the bot container to install it.") from None
+    except subprocess.CalledProcessError as exc:
+        output.unlink(missing_ok=True)
+        detail = (exc.stderr or "").strip().splitlines()
+        detail = detail[-1][:240] if detail else "FFmpeg conversion failed."
+        raise RuntimeError(f"Could not convert this video to MP4: {detail}") from None
+
+    if not output.is_file() or output.stat().st_size <= 0:
+        output.unlink(missing_ok=True)
+        raise RuntimeError("FFmpeg did not create a valid MP4 file.")
+    return output
+
+
 def download(url, folder, progress_hook):
-    """Download a single media item; return (MP4 path, safe metadata)."""
+    """Download one public media item; return (MP4 path, safe metadata)."""
     validate_public_url(url)
     root = Path(folder)
     root.mkdir(parents=True, exist_ok=True)
@@ -52,12 +100,9 @@ def download(url, folder, progress_hook):
         "noplaylist": True,
         "max_downloads": 1,
         "max_filesize": MAX_BYTES,
-        # Keep merged source streams in MKV, then convert the final file to MP4.
-        # This also handles single-file WebM downloads via the same converter.
+        # MKV is a safe intermediate container for mixed video/audio codecs.
+        # The final container is produced explicitly by _make_mp4 below.
         "merge_output_format": "mkv",
-        "postprocessors": [
-            {"key": "FFmpegVideoConvertor", "preferedformat": "mp4"},
-        ],
         "restrictfilenames": True,
         "windowsfilenames": True,
         "quiet": True,
@@ -83,39 +128,26 @@ def download(url, folder, progress_hook):
                 raise ValueError("Playlist downloads are disabled. Send one video URL.")
             info = entries[0]
 
-        paths = []
-        for key in ("filepath", "_filename"):
-            value = info.get(key)
-            if value:
-                paths.append(Path(value))
-        requested = info.get("requested_downloads") or []
-        for item in requested:
-            if isinstance(item, dict) and item.get("filepath"):
-                paths.append(Path(item["filepath"]))
-        try:
-            paths.append(Path(ydl.prepare_filename(info)))
-        except Exception:
-            pass
+    candidates = [
+        path for path in root.rglob("*")
+        if path.is_file()
+        and path.suffix.lower() in MEDIA_EXTENSIONS
+        and path.stat().st_size > 0
+        and not path.name.endswith((".part", ".ytdl"))
+    ]
+    if not candidates:
+        raise RuntimeError("yt-dlp finished but no video file was created.")
 
-    # Do not accidentally return the original WebM/MKV source stream when
-    # yt-dlp also reports intermediate download paths.
-    found = []
-    for path in paths:
-        if path.suffix.lower() == ".mp4" and path.is_file() and path.stat().st_size > 0 and path not in found:
-            found.append(path)
-
-    if not found:
-        found = [
-            path for path in root.iterdir()
-            if path.is_file() and path.suffix.lower() == ".mp4" and path.stat().st_size > 0
-        ]
-    if not found:
-        raise RuntimeError("yt-dlp finished but no MP4 file was created. Check that FFmpeg is installed and the media can be converted.")
-
-    path = max(found, key=lambda item: item.stat().st_size)
+    # yt-dlp's merge output is the largest final media file in this isolated
+    # temporary folder; downloaded fragments are removed by yt-dlp after merge.
+    source = max(candidates, key=lambda item: item.stat().st_size)
+    path = _make_mp4(source)
     file_size = path.stat().st_size
     if file_size > MAX_BYTES:
         raise ValueError("The downloaded MP4 is over Telegram's 2 GB upload limit.")
+    if path.suffix.lower() != ".mp4":
+        raise RuntimeError("Refusing to upload: the final file is not MP4.")
+
     return path, {
         "title": str(info.get("title") or path.stem)[:180],
         "duration": int(info.get("duration") or 0),
